@@ -1,0 +1,18 @@
+[Unit]
+Description=Back up OTOBO and directories with backupctl
+Documentation=file:///opt/otobo/backupctl/README.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+# Old versions are only removed if all backups succeeded, so failing backups never
+# lead to fewer restorable versions
+ExecStart=/usr/local/sbin/backupctl backup --all
+ExecStart=/usr/local/sbin/backupctl forget --all
+# System services have no HOME, restic needs a cache directory to work efficiently
+CacheDirectory=backupctl
+Environment=RESTIC_CACHE_DIR=/var/cache/backupctl
+# Keep the impact on OTOBO low
+Nice=10
+IOSchedulingClass=idle

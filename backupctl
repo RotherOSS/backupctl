@@ -1,203 +1,1396 @@
 #!/usr/bin/env bash
+#
+# backupctl - creates and manages encrypted backups of OTOBO installations
+# and directories using restic and an S3 storage.
+
+BACKUPCTL_CONFIG="/etc/backupctl.yml"
+BACKUPCTL_LOCK="/run/lock/backupctl.lock"
+# Set by backupctl::config::load
+BACKUPCTL_HOST=""
+
+readonly BACKUPCTL_RETENTION_KEYS=(keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly)
+
+# Files and directories of an OTOBO home that are backed up, relative to the home
+readonly BACKUPCTL_OTOBO_PATHS=(Kernel/Config.pm Kernel/Config/Files Custom var)
+
+# Kernel/Config.pm is Perl code, so the database settings are read with Perl inside the web
+# container. Prints DSN, host, database, user and password, one per line.
+readonly BACKUPCTL_OTOBO_DB_SETTINGS='
+  use lib ".", "Kernel/cpan-lib";
+  use Kernel::Config;
+  my $Config = Kernel::Config->new();
+  print(($Config->Get($_) // ""), "\n") for qw(DatabaseDSN DatabaseHost Database DatabaseUser DatabasePw);'
+
+# Prints the article directory of the file system article storage as seen inside the OTOBO home,
+# placeholders like <OTOBO_CONFIG_Home> are replaced.
+readonly BACKUPCTL_OTOBO_ARTICLE_DIR='
+  use lib ".", "Kernel/cpan-lib";
+  use Kernel::Config;
+  my $Config = Kernel::Config->new();
+  my $Dir = $Config->Get("Ticket::Article::Backend::MIMEBase::ArticleDataDir") // "";
+  $Dir =~ s{<OTOBO_CONFIG_(\w+)>}{$Config->Get($1) // ""}ge;
+  print "$Dir\n";'
+
+# jq program that groups the snapshots of an 'otobo' profile into backup runs, sorted by time.
+# Each run has a 'files' and a 'database' snapshot, linked by the 'run-…' tag.
+readonly BACKUPCTL_JQ_RUNS='
+  [ .[]
+    | ((.tags // []) | map(select(startswith("run-"))) | .[0]) as $run
+    | select($run != null)
+    | {run: $run, part: (if (.tags | index("files")) then "files" else "database" end), id, time, paths} ]
+  | group_by(.run)
+  | map({run: .[0].run, time: (map(.time) | min),
+         files: (map(select(.part == "files")) | .[0]),
+         database: (map(select(.part == "database")) | .[0])})
+  | sort_by(.time)'
 
 function backupctl::usage {
-    local error_msg="${1:-}"
+  local error_msg="${1:-}"
 
-    if [[ -n "${error_msg}" ]]; then
-        echo "${error_msg}" >&2
-        echo >&2
-    fi
+  if [[ -n "${error_msg}" ]]; then
+    echo "${error_msg}" >&2
+    echo >&2
+  fi
 
-    echo "Usage: backupctl <command> [options]"
-    echo
-    echo "Description:"
-    echo "  This script is used to create database and file backups for dedicated systems."
-    echo
-    echo "Commands:"
-    echo "  backup      Manually creates a backup from a backup target"
-    echo "  restore     Restores a backup from a backup target"
-    echo "  prune       Removes all created backups from this system on the remote storage"
-    echo "  snapshots   Lists all available versions from a backup target"
-    echo "  profiles    Lists all backup targets"
-    echo "  forget      Removes old versions from a backup target"
-    echo
-    echo "Options:"
-    echo "  -h, --help  Show this help"
-    echo
-    echo "Run 'backupctl <command> --help' for more information on a command."
+  echo "Usage: backupctl [--config PATH] <command> [options]"
+  echo
+  echo "Description:"
+  echo "  This script is used to create backups of OTOBO installations and directories."
+  echo
+  echo "Commands:"
+  echo "  backup      Manually creates a backup from a backup target"
+  echo "  restore     Restores a backup from a backup target"
+  echo "  prune       Removes all created backups from this system on the remote storage"
+  echo "  snapshots   Lists all available versions from a backup target"
+  echo "  profiles    Lists all backup targets"
+  echo "  forget      Removes old versions from a backup target"
+  echo
+  echo "Options:"
+  echo "  --config PATH  Use PATH as configuration file (default: ${BACKUPCTL_CONFIG})"
+  echo "  -h, --help     Show this help"
+  echo
+  echo "Run 'backupctl <command> --help' for more information on a command."
 }
 
 function backupctl::usage::backup {
-    local error_msg="${1:-}"
+  local error_msg="${1:-}"
 
-    if [[ -n "${error_msg}" ]]; then
-        echo "${error_msg}" >&2
-        echo >&2
-    fi
+  if [[ -n "${error_msg}" ]]; then
+    echo "${error_msg}" >&2
+    echo >&2
+  fi
 
-    echo "Usage: backupctl backup [options] PROFILE"
-    echo "       backupctl backup [options] --all"
-    echo
-    echo "Description:"
-    echo "  Manually creates a backup from a backup target."
-    echo "  Either a single PROFILE or --all must be given."
-    echo
-    echo "Arguments:"
-    echo "  PROFILE      Name of the backup target to back up"
-    echo
-    echo "Options:"
-    echo "  --all        Back up all configured backup targets"
-    echo "  -h, --help   Show this help"
+  echo "Usage: backupctl backup [options] PROFILE..."
+  echo "       backupctl backup [options] --all"
+  echo
+  echo "Description:"
+  echo "  Manually creates a backup from one or more backup targets."
+  echo "  Either one or more PROFILEs or --all must be given."
+  echo
+  echo "  Profiles of type 'otobo' save the database and the files (Kernel/Config.pm,"
+  echo "  Kernel/Config/Files, Custom, var) as two snapshots of one backup run."
+  echo
+  echo "Arguments:"
+  echo "  PROFILE      Name of a backup target to back up"
+  echo
+  echo "Options:"
+  echo "  --all        Back up all configured backup targets"
+  echo "  -h, --help   Show this help"
 }
 
 function backupctl::usage::restore {
-    local error_msg="${1:-}"
+  local error_msg="${1:-}"
 
-    if [[ -n "${error_msg}" ]]; then
-        echo "${error_msg}" >&2
-        echo >&2
-    fi
+  if [[ -n "${error_msg}" ]]; then
+    echo "${error_msg}" >&2
+    echo >&2
+  fi
 
-    echo "Usage: backupctl restore [options] PROFILE [SNAPSHOT]"
-    echo
-    echo "Description:"
-    echo "  Restores a backup from a backup target."
-    echo "  If no SNAPSHOT is given, the latest snapshot is restored."
-    echo
-    echo "Arguments:"
-    echo "  PROFILE      Name of the backup target to restore from"
-    echo "  SNAPSHOT     ID of the snapshot to restore (see 'backupctl snapshots')"
-    echo
-    echo "Options:"
-    echo "  --target DIR    Restore into DIR instead of the original location"
-    echo "  -y, --yes       Do not ask for confirmation"
-    echo "  -h, --help      Show this help"
+  echo "Usage: backupctl restore [options] PROFILE [SNAPSHOT]"
+  echo
+  echo "Description:"
+  echo "  Restores a backup from a backup target."
+  echo "  If no SNAPSHOT is given, the latest backup is restored."
+  echo
+  echo "  Directories are restored to their original location. Profiles of type"
+  echo "  'otobo' restore the files into the current OTOBO home and import the"
+  echo "  database. Existing files and tables are overwritten, files and tables"
+  echo "  that are not part of the backup are kept."
+  echo
+  echo "Arguments:"
+  echo "  PROFILE      Name of the backup target to restore from"
+  echo "  SNAPSHOT     Snapshot ID or run (see 'backupctl snapshots')"
+  echo
+  echo "Options:"
+  echo "  --target DIR       Only write the backup into DIR, nothing is overwritten or imported"
+  echo "  --files-only       Only restore the files ('otobo' profiles only)"
+  echo "  --database-only    Only restore the database ('otobo' profiles only)"
+  echo "  -y, --yes          Do not ask for confirmation"
+  echo "  -h, --help         Show this help"
 }
 
 function backupctl::usage::prune {
-    local error_msg="${1:-}"
+  local error_msg="${1:-}"
 
-    if [[ -n "${error_msg}" ]]; then
-        echo "${error_msg}" >&2
-        echo >&2
-    fi
+  if [[ -n "${error_msg}" ]]; then
+    echo "${error_msg}" >&2
+    echo >&2
+  fi
 
-    echo "Usage: backupctl prune [options]"
-    echo
-    echo "Description:"
-    echo "  Removes all created backups from this system on the remote storage."
-    echo "  This cannot be undone."
-    echo
-    echo "Options:"
-    echo "  -y, --yes    Do not ask for confirmation"
-    echo "  -h, --help   Show this help"
+  echo "Usage: backupctl prune [options]"
+  echo
+  echo "Description:"
+  echo "  Removes all created backups from this system on the remote storage."
+  echo "  This cannot be undone."
+  echo
+  echo "Options:"
+  echo "  -y, --yes    Do not ask for confirmation"
+  echo "  -h, --help   Show this help"
 }
 
 function backupctl::usage::snapshots {
-    local error_msg="${1:-}"
+  local error_msg="${1:-}"
 
-    if [[ -n "${error_msg}" ]]; then
-        echo "${error_msg}" >&2
-        echo >&2
-    fi
+  if [[ -n "${error_msg}" ]]; then
+    echo "${error_msg}" >&2
+    echo >&2
+  fi
 
-    echo "Usage: backupctl snapshots [options] PROFILE"
-    echo
-    echo "Description:"
-    echo "  Lists all available versions from a backup target."
-    echo
-    echo "Arguments:"
-    echo "  PROFILE      Name of the backup target"
-    echo
-    echo "Options:"
-    echo "  -h, --help   Show this help"
+  echo "Usage: backupctl snapshots [options] PROFILE"
+  echo
+  echo "Description:"
+  echo "  Lists all available versions from a backup target."
+  echo "  For profiles of type 'otobo' one line per backup run is shown."
+  echo
+  echo "Arguments:"
+  echo "  PROFILE      Name of the backup target"
+  echo
+  echo "Options:"
+  echo "  -h, --help   Show this help"
 }
 
 function backupctl::usage::profiles {
-    local error_msg="${1:-}"
+  local error_msg="${1:-}"
 
-    if [[ -n "${error_msg}" ]]; then
-        echo "${error_msg}" >&2
-        echo >&2
-    fi
+  if [[ -n "${error_msg}" ]]; then
+    echo "${error_msg}" >&2
+    echo >&2
+  fi
 
-    echo "Usage: backupctl profiles [options]"
-    echo
-    echo "Description:"
-    echo "  Lists all backup targets."
-    echo
-    echo "Options:"
-    echo "  -h, --help   Show this help"
+  echo "Usage: backupctl profiles [options]"
+  echo
+  echo "Description:"
+  echo "  Lists all backup targets."
+  echo
+  echo "Options:"
+  echo "  -h, --help   Show this help"
 }
 
 function backupctl::usage::forget {
-    local error_msg="${1:-}"
+  local error_msg="${1:-}"
 
-    if [[ -n "${error_msg}" ]]; then
-        echo "${error_msg}" >&2
-        echo >&2
-    fi
+  if [[ -n "${error_msg}" ]]; then
+    echo "${error_msg}" >&2
+    echo >&2
+  fi
 
-    echo "Usage: backupctl forget [options] PROFILE"
-    echo "       backupctl forget [options] --all"
-    echo
-    echo "Description:"
-    echo "  Removes old versions from a backup target."
-    echo "  Either a single PROFILE or --all must be given."
-    echo
-    echo "Arguments:"
-    echo "  PROFILE      Name of the backup target to clean up"
-    echo
-    echo "Options:"
-    echo "  --all           Clean up all configured backup targets"
-    echo "  --keep COUNT    Amount of versions to keep"
-    echo "  --dry-run       Only show which versions would be removed"
-    echo "  -h, --help      Show this help"
+  echo "Usage: backupctl forget [options] PROFILE..."
+  echo "       backupctl forget [options] --all"
+  echo
+  echo "Description:"
+  echo "  Removes old versions from one or more backup targets according to the"
+  echo "  retention policy in the configuration file and frees the unused storage."
+  echo "  Either one or more PROFILEs or --all must be given."
+  echo
+  echo "Arguments:"
+  echo "  PROFILE      Name of a backup target to clean up, may also be a target"
+  echo "               that was removed from the configuration file"
+  echo
+  echo "Options:"
+  echo "  --all           Clean up all configured backup targets"
+  echo "  --keep COUNT    Keep the last COUNT versions, ignores the retention policy"
+  echo "  --dry-run       Only show which versions would be removed"
+  echo "  -h, --help      Show this help"
 }
 
+#######################################
+# Parses global options and dispatches to the given command.
+# Globals:
+#   BACKUPCTL_CONFIG
+# Arguments:
+#   [--config PATH] COMMAND [OPTIONS...]
+# Returns:
+#   Exits with 1 on unknown commands or invalid global options
+#######################################
 function backupctl::main {
-    case "${1:-help}" in
+  # Parse global options until the command is reached
+  while [[ "$#" -gt 0 ]]; do
+    case "${1}" in
+      --config)
+        if [[ -z "${2:-}" ]]; then
+          backupctl::usage "Option '--config' requires a PATH"
+          exit 1
+        fi
+        BACKUPCTL_CONFIG="${2}"
+        shift 2
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  case "${1:-help}" in
     backup)
-        shift
-        backupctl::cmd::backup "$@"
-        ;;
-    restore)
-        shift
-        ;;
-    prune)
-        shift
-        ;;
-    snapshots)
-        shift
-        ;;
+      shift
+      backupctl::cmd::backup "$@"
+      ;;
     profiles)
-        shift
-        ;;
+      shift
+      backupctl::cmd::profiles "$@"
+      ;;
+    snapshots)
+      shift
+      backupctl::cmd::snapshots "$@"
+      ;;
     forget)
-        shift
-        ;;
+      shift
+      backupctl::cmd::forget "$@"
+      ;;
+    restore)
+      shift
+      backupctl::cmd::restore "$@"
+      ;;
+    prune)
+      shift
+      backupctl::cmd::prune "$@"
+      ;;
     help | --help | -h)
-        backupctl::usage
+      backupctl::usage
+      exit 0
+      ;;
+    *)
+      backupctl::usage "Unknown command: ${1}"
+      exit 1
+      ;;
+  esac
+}
+
+# Ensures the script runs as root, all required tools are installed
+# and the configuration file is readable. Exits with 1 otherwise.
+function backupctl::util::preflight {
+  local cmd
+
+  if [[ "${EUID}" -ne 0 ]]; then
+    echo "backupctl must be run as root" >&2
+    exit 1
+  fi
+
+  for cmd in yq restic; do
+    if ! command -v "${cmd}" >/dev/null; then
+      echo "Required command '${cmd}' not found" >&2
+      exit 1
+    fi
+  done
+
+  if [[ ! -r "${BACKUPCTL_CONFIG}" ]]; then
+    echo "Configuration file '${BACKUPCTL_CONFIG}' not found or not readable" >&2
+    exit 1
+  fi
+}
+
+#######################################
+# Prints a setting from the configuration.
+# Globals:
+#   BACKUPCTL_CONFIG
+# Arguments:
+#   Dot separated path, e.g. 'storage.bucket' or 'profiles.portal.type'
+#   Default value (optional), makes the setting optional
+# Outputs:
+#   Writes the value to stdout, errors to stderr
+# Returns:
+#   1 if the setting is missing or empty and no default is given
+#######################################
+function backupctl::config::get {
+  local -r path="${1}"
+  local value
+
+  if ! value="$(yq -r --arg path "${path}" 'getpath($path | split(".")) // empty' "${BACKUPCTL_CONFIG}")"; then
+    echo "Can't read setting '${path}' from ${BACKUPCTL_CONFIG}" >&2
+    return 1
+  fi
+
+  if [[ -z "${value}" ]]; then
+    if [[ "$#" -ge 2 ]]; then
+      echo "${2}"
+      return 0
+    fi
+    echo "Missing setting '${path}' in ${BACKUPCTL_CONFIG}" >&2
+    return 1
+  fi
+
+  echo "${value}"
+}
+
+# Makes sure only one backupctl process works on the repository at a time.
+# Exits with 1 if another process holds the lock. The lock is released when the script ends.
+function backupctl::util::lock {
+  local fd
+
+  if ! exec {fd}>"${BACKUPCTL_LOCK}"; then
+    echo "Can't open lock file ${BACKUPCTL_LOCK}" >&2
+    exit 1
+  fi
+
+  if ! flock --nonblock "${fd}"; then
+    echo "Another backupctl process is running" >&2
+    exit 1
+  fi
+}
+
+# Asks the user to confirm an action. Succeeds without asking if the second argument is 1 ('-y').
+# Fails without a terminal, so nothing is overwritten by accident in scripts.
+function backupctl::util::confirm {
+  local -r question="${1}"
+  local -r assume_yes="${2}"
+  local answer
+
+  if [[ "${assume_yes}" -eq 1 ]]; then
+    return 0
+  fi
+
+  if [[ ! -t 0 ]]; then
+    echo "Confirmation required, use '-y' to run non-interactively" >&2
+    return 1
+  fi
+
+  read -r -p "${question} [y/N] " answer
+  [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]]
+}
+
+# Prints all configured backup profiles, one per line.
+function backupctl::config::profiles {
+  yq -r '.profiles | keys | .[]' "${BACKUPCTL_CONFIG}"
+}
+
+# Prints one error message per invalid entry of the global retention policy.
+function backupctl::config::retention_errors {
+  local allowed
+
+  allowed="$(printf '"%s",' "${BACKUPCTL_RETENTION_KEYS[@]}")"
+
+  yq -r "
+    .retention // {}
+    | if type != \"object\" then \"'retention' must be a map\"
+      else to_entries[]
+        | if (.key | IN(${allowed%,}) | not) then \"Unknown setting 'retention.\(.key)'\"
+          elif (.value | type) != \"number\" or .value < 1 or .value != (.value | floor)
+            then \"'retention.\(.key)' must be a positive integer\"
+          else empty end
+      end" "${BACKUPCTL_CONFIG}"
+}
+
+# Prints the restic options of the global retention policy (e.g. '--keep-daily' '7'), one per line.
+function backupctl::config::retention_options {
+  yq -r '.retention // {} | to_entries[] | "--\(.key | gsub("_"; "-"))", (.value | tostring)' "${BACKUPCTL_CONFIG}"
+}
+
+#######################################
+# Validates the global configuration and determines the host name.
+# Globals:
+#   BACKUPCTL_CONFIG
+#   BACKUPCTL_HOST (set)
+# Outputs:
+#   Writes all found errors to stderr
+# Returns:
+#   1 if the configuration is invalid
+#######################################
+function backupctl::config::load {
+  local -a errors=()
+  local error
+  local key
+
+  if ! yq . "${BACKUPCTL_CONFIG}" >/dev/null 2>&1; then
+    echo "Configuration file ${BACKUPCTL_CONFIG} is not valid YAML" >&2
+    return 1
+  fi
+
+  for key in storage.endpoint storage.bucket \
+    credentials.encryption_secret credentials.s3_username credentials.s3_password; do
+    if ! backupctl::config::get "${key}" >/dev/null 2>&1; then
+      errors+=("Missing setting '${key}'")
+    fi
+  done
+
+  if ! yq -e '.profiles | type == "object" and length > 0' "${BACKUPCTL_CONFIG}" >/dev/null 2>&1; then
+    errors+=("'profiles' must contain at least one profile")
+  fi
+
+  mapfile -t -O "${#errors[@]}" errors < <(backupctl::config::retention_errors)
+
+  # The host name is part of the repository path, so it must never change silently
+  if ! BACKUPCTL_HOST="$(backupctl::config::get storage.host "$(hostname -f 2>/dev/null)")" \
+    || [[ -z "${BACKUPCTL_HOST}" ]]; then
+    errors+=("Can't determine the host name, set 'storage.host'")
+  fi
+
+  if [[ "${#errors[@]}" -gt 0 ]]; then
+    echo "Invalid configuration in ${BACKUPCTL_CONFIG}:" >&2
+    for error in "${errors[@]}"; do
+      echo "  - ${error}" >&2
+    done
+    return 1
+  fi
+}
+
+# Fails with an error message if the profile name contains invalid characters.
+# Profile names are used as restic tags and in dot separated config paths, and
+# must not clash with the tags of 'otobo' backup runs.
+function backupctl::config::check_profile_name {
+  if [[ ! "${1}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo "Invalid profile name '${1}', only letters, digits, '_' and '-' are allowed" >&2
+    return 1
+  fi
+
+  if [[ "${1}" == "files" || "${1}" == "database" || "${1}" == run-* ]]; then
+    echo "Invalid profile name '${1}', 'files', 'database' and 'run-…' are reserved" >&2
+    return 1
+  fi
+}
+
+#######################################
+# Validates a single backup profile.
+# Globals:
+#   BACKUPCTL_CONFIG
+# Arguments:
+#   Profile name
+# Outputs:
+#   Writes all found errors to stderr
+# Returns:
+#   1 if the profile doesn't exist or is invalid
+#######################################
+function backupctl::config::validate_profile {
+  local -r profile="${1}"
+  local -a errors=()
+  local -a allowed=()
+  local -a required=()
+  local error
+  local key
+  local type
+  local path
+
+  backupctl::config::check_profile_name "${profile}" || return 1
+
+  if ! yq -e --arg p "${profile}" '.profiles | has($p)' "${BACKUPCTL_CONFIG}" >/dev/null 2>&1; then
+    echo "Profile '${profile}' doesn't exist in ${BACKUPCTL_CONFIG}" >&2
+    return 1
+  fi
+
+  if ! yq -e --arg p "${profile}" '.profiles[$p] | type == "object"' "${BACKUPCTL_CONFIG}" >/dev/null 2>&1; then
+    echo "Invalid profile '${profile}', it must be a map of settings" >&2
+    return 1
+  fi
+
+  type="$(backupctl::config::get "profiles.${profile}.type" "")"
+  case "${type}" in
+    dir)
+      required=(path)
+      allowed=(type path)
+      ;;
+    otobo)
+      required=(container)
+      allowed=(type container)
+      ;;
+    "")
+      errors+=("Missing setting 'type'")
+      ;;
+    *)
+      errors+=("Invalid type '${type}', must be one of: otobo, dir")
+      ;;
+  esac
+
+  for key in "${required[@]}"; do
+    if ! backupctl::config::get "profiles.${profile}.${key}" >/dev/null 2>&1; then
+      errors+=("Missing setting '${key}'")
+    fi
+  done
+
+  if [[ "${#allowed[@]}" -gt 0 ]]; then
+    while IFS= read -r key; do
+      if [[ ! " ${allowed[*]} " == *" ${key} "* ]]; then
+        errors+=("Unknown setting '${key}' for type '${type}'")
+      fi
+    done < <(yq -r --arg p "${profile}" '.profiles[$p] | keys | .[]' "${BACKUPCTL_CONFIG}")
+  fi
+
+  if [[ "${type}" == "dir" ]]; then
+    path="$(backupctl::config::get "profiles.${profile}.path" "")"
+    if [[ -n "${path}" && "${path}" != /* ]]; then
+      errors+=("'path' must be absolute")
+    fi
+  fi
+
+  if [[ "${#errors[@]}" -gt 0 ]]; then
+    echo "Invalid profile '${profile}':" >&2
+    for error in "${errors[@]}"; do
+      echo "  - ${error}" >&2
+    done
+    return 1
+  fi
+}
+
+#######################################
+# Exports the environment variables restic needs to access the repository.
+# Globals:
+#   BACKUPCTL_HOST
+#   RESTIC_REPOSITORY, RESTIC_PASSWORD, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (exported)
+# Returns:
+#   1 if a setting can't be read
+#######################################
+function backupctl::restic::env {
+  local endpoint
+  local bucket
+
+  endpoint="$(backupctl::config::get storage.endpoint)" || return 1
+  bucket="$(backupctl::config::get storage.bucket)" || return 1
+
+  export RESTIC_REPOSITORY="s3:${endpoint%/}/${bucket}/${BACKUPCTL_HOST}"
+  RESTIC_PASSWORD="$(backupctl::config::get credentials.encryption_secret)" || return 1
+  AWS_ACCESS_KEY_ID="$(backupctl::config::get credentials.s3_username)" || return 1
+  AWS_SECRET_ACCESS_KEY="$(backupctl::config::get credentials.s3_password)" || return 1
+  export RESTIC_PASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+}
+
+# Initializes the restic repository if it doesn't exist yet.
+function backupctl::restic::init_repo {
+  # 'restic init' refuses to overwrite an existing repository, so a failing check
+  # caused by network or password problems can't destroy anything
+  if restic cat config >/dev/null 2>&1; then
+    return 0
+  fi
+
+  echo "Initializing repository ${RESTIC_REPOSITORY}"
+  restic init
+}
+
+# Prints the ID of the snapshot from the JSON output of 'restic backup' in the given file.
+function backupctl::restic::summary_snapshot {
+  if [[ "$(grep '"message_type":"summary"' "${1}")" =~ \"snapshot_id\":\"([0-9a-f]+)\" ]]; then
+    echo "${BASH_REMATCH[1]}"
+  fi
+}
+
+# Prints the snapshots of this host and profile as JSON.
+function backupctl::restic::snapshots_json {
+  if ! restic snapshots --json --host "${BACKUPCTL_HOST}" --tag "${1}" 2>/dev/null; then
+    echo "Can't read snapshots from repository ${RESTIC_REPOSITORY}" >&2
+    return 1
+  fi
+}
+
+# Succeeds if the snapshots in the given JSON belong to an 'otobo' profile (backup runs).
+function backupctl::restic::is_run_based {
+  yq -e 'any(.[]; (.tags // []) | any(startswith("run-")))' <<< "${1}" >/dev/null 2>&1
+}
+
+#######################################
+# Streams the output of a command into a new snapshot and prints the snapshot ID.
+# If the command fails, the incomplete snapshot restic saved anyway is removed again.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   File name inside the snapshot
+#   restic options (e.g. tags), terminated by '--'
+#   Command and its arguments
+# Outputs:
+#   Writes the snapshot ID to stdout, errors to stderr
+# Returns:
+#   1 if the command or the upload failed
+#######################################
+function backupctl::restic::backup_stdin {
+  local -r filename="${1}"
+  local -a options=()
+  local -a status=()
+  local output
+  local snapshot
+
+  shift
+  while [[ "$#" -gt 0 && "${1}" != "--" ]]; do
+    options+=("${1}")
+    shift
+  done
+  shift
+
+  # PIPESTATUS is lost inside $(…), so the JSON output of restic goes to a temporary file
+  output="$(mktemp)" || return 1
+  "$@" \
+    | restic backup --json --quiet --host "${BACKUPCTL_HOST}" "${options[@]}" \
+      --stdin --stdin-filename "${filename}" > "${output}"
+  status=("${PIPESTATUS[@]}")
+  snapshot="$(backupctl::restic::summary_snapshot "${output}")"
+  rm -f "${output}"
+
+  if [[ "${status[0]}" -ne 0 ]]; then
+    echo "Dump failed with exit code ${status[0]}" >&2
+    if [[ -n "${snapshot}" ]] && ! restic forget --quiet "${snapshot}" >/dev/null; then
+      echo "Couldn't remove incomplete snapshot ${snapshot:0:8}, remove it manually" >&2
+    fi
+    return 1
+  fi
+
+  if [[ "${status[1]}" -ne 0 ]]; then
+    echo "Saving the dump failed with exit code ${status[1]}" >&2
+    return 1
+  fi
+
+  echo "${snapshot}"
+}
+
+#######################################
+# Backs up files and directories and prints the snapshot ID.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   restic options (e.g. tags), terminated by '--'
+#   Paths to back up
+# Outputs:
+#   Writes the snapshot ID to stdout, unreadable files and errors to stderr
+# Returns:
+#   The exit code of restic: 3 if some files couldn't be read (snapshot was saved anyway)
+#######################################
+function backupctl::restic::backup_files {
+  local -a options=()
+  local output
+  local status
+  local line
+
+  while [[ "$#" -gt 0 && "${1}" != "--" ]]; do
+    options+=("${1}")
+    shift
+  done
+  shift
+
+  # restic writes errors about unreadable files as JSON to stderr, so both go into the file
+  output="$(mktemp)" || return 1
+  restic backup --json --quiet --host "${BACKUPCTL_HOST}" "${options[@]}" "$@" > "${output}" 2>&1
+  status=$?
+
+  while IFS= read -r line; do
+    if [[ "${line}" =~ \"message_type\":\"error\".*\"item\":\"([^\"]*)\" ]]; then
+      echo "Can't read ${BASH_REMATCH[1]}" >&2
+    elif [[ "${line}" != "{"* ]]; then
+      echo "${line}" >&2
+    fi
+  done < "${output}"
+
+  backupctl::restic::summary_snapshot "${output}"
+  rm -f "${output}"
+
+  return "${status}"
+}
+
+#######################################
+# Prints the full ID and the paths of a snapshot, if it belongs to the profile on this host.
+# restic ignores --host and --tag for explicit snapshot IDs, so this is checked here.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   Profile name
+#   Snapshot ID or 'latest'
+# Outputs:
+#   Writes the ID in the first line and one path per following line to stdout
+# Returns:
+#   1 if no matching snapshot was found
+#######################################
+function backupctl::restic::find_snapshot {
+  local -r profile="${1}"
+  local -r snapshot="${2}"
+  local json
+  local result
+
+  if ! json="$(restic snapshots --json --host "${BACKUPCTL_HOST}" --tag "${profile}" "${snapshot}" 2>/dev/null)"; then
+    echo "Can't read snapshots from repository ${RESTIC_REPOSITORY}" >&2
+    return 1
+  fi
+
+  result="$(yq -r --arg host "${BACKUPCTL_HOST}" --arg profile "${profile}" '
+    [.[] | select(.hostname == $host and (.tags // [] | index($profile)))][0] // empty
+    | .id, .paths[]' <<< "${json}")"
+
+  if [[ -z "${result}" ]]; then
+    echo "No snapshot '${snapshot}' found for profile '${profile}' on host '${BACKUPCTL_HOST}'" >&2
+    return 1
+  fi
+
+  echo "${result}"
+}
+
+#######################################
+# Prints a complete backup run of an 'otobo' profile on this host.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   Profile name
+#   'latest', a run ('run-…') or the ID (prefix) of one of its snapshots
+# Outputs:
+#   Writes run, files snapshot ID, database snapshot ID, OTOBO home inside the files snapshot,
+#   path of the dump inside the database snapshot and the article directory outside of the
+#   OTOBO home inside the files snapshot ('-' if there is none) to stdout, one per line
+# Returns:
+#   1 if no matching complete run was found
+#######################################
+function backupctl::restic::find_run {
+  local -r profile="${1}"
+  local -r selector="${2}"
+  local json
+  local result
+
+  json="$(backupctl::restic::snapshots_json "${profile}")" || return 1
+
+  result="$(yq -r --arg s "${selector}" "${BACKUPCTL_JQ_RUNS}"'
+    | map(select(.files != null and .database != null))
+    | if $s == "latest" then (last // empty)
+      elif ($s | startswith("run-")) then (map(select(.run == $s)) | .[0] // empty)
+      else (map(select((.files.id | startswith($s)) or (.database.id | startswith($s)))) | .[0] // empty)
+      end
+    | (.files.paths[] | select(endswith("/var")) | rtrimstr("/var")) as $home
+    | .run, .files.id, .database.id, $home, .database.paths[0],
+      ((.files.paths | map(select(startswith($home + "/") | not)) | .[0]) // "-")' <<< "${json}")"
+
+  if [[ -z "${result}" ]]; then
+    echo "No complete backup run '${selector}' found for profile '${profile}' on host '${BACKUPCTL_HOST}'" >&2
+    return 1
+  fi
+
+  echo "${result}"
+}
+
+# Fails with an error message if docker is missing or the container isn't running.
+function backupctl::otobo::check_container {
+  local -r container="${1}"
+
+  if ! command -v docker >/dev/null; then
+    echo "Required command 'docker' not found" >&2
+    return 1
+  fi
+
+  if [[ "$(docker inspect --format '{{.State.Running}}' "${container}" 2>/dev/null)" != "true" ]]; then
+    echo "Container '${container}' doesn't exist or isn't running" >&2
+    return 1
+  fi
+}
+
+#######################################
+# Prints the command prefix that runs a command as OTOBO user in /opt/otobo of the web container.
+# Arguments:
+#   Profile name
+# Outputs:
+#   Writes one argument per line to stdout, errors to stderr
+# Returns:
+#   1 if the container can't be used
+#######################################
+function backupctl::otobo::runner {
+  local -r profile="${1}"
+  local container
+
+  container="$(backupctl::config::get "profiles.${profile}.container")" || return 1
+  backupctl::otobo::check_container "${container}" || return 1
+
+  # '-e MYSQL_PWD' without a value passes the variable from this process, so the password
+  # never shows up on a command line
+  printf '%s\n' docker exec -i -e MYSQL_PWD --user otobo --workdir /opt/otobo "${container}"
+}
+
+#######################################
+# Prints host, database, user and password of the OTOBO database from Kernel/Config.pm.
+# Arguments:
+#   Runner command prefix (see backupctl::otobo::runner)
+# Outputs:
+#   Writes one value per line to stdout, errors to stderr
+# Returns:
+#   1 if the settings can't be read or the database isn't supported
+#######################################
+function backupctl::otobo::db_settings {
+  local -a settings=()
+
+  mapfile -t settings < <("$@" perl -e "${BACKUPCTL_OTOBO_DB_SETTINGS}")
+
+  if [[ "${#settings[@]}" -ne 5 ]]; then
+    echo "Can't read the database settings from Kernel/Config.pm" >&2
+    return 1
+  fi
+
+  if [[ ! "${settings[0],,}" =~ ^dbi:(mysql|mariadb): ]]; then
+    echo "Unsupported database '${settings[0]}', only MySQL and MariaDB are supported" >&2
+    return 1
+  fi
+
+  if [[ "${settings[4]}" == "{"* ]]; then
+    echo "Encrypted database passwords in Kernel/Config.pm are not supported" >&2
+    return 1
+  fi
+
+  printf '%s\n' "${settings[@]:1}"
+}
+
+#######################################
+# Prints the article directory (ArticleDataDir) as path on this host. The path inside the
+# container is translated with the mounts of the container.
+# Arguments:
+#   Profile name
+#   Runner command prefix (see backupctl::otobo::runner)
+# Outputs:
+#   Writes the path to stdout (nothing if there is no such directory), errors to stderr
+# Returns:
+#   1 if the directory can't be read or only exists inside the container
+#######################################
+function backupctl::otobo::article_dir {
+  local -r profile="${1}"
+  local dir
+  local container
+  local destination
+  local source
+  local match=""
+  local match_source=""
+
+  shift
+
+  if ! dir="$("$@" perl -e "${BACKUPCTL_OTOBO_ARTICLE_DIR}")"; then
+    echo "Can't read the article directory from the OTOBO configuration" >&2
+    return 1
+  fi
+
+  if [[ -z "${dir}" ]]; then
+    return 0
+  fi
+
+  container="$(backupctl::config::get "profiles.${profile}.container")" || return 1
+
+  # The mount with the longest destination that contains the directory
+  while IFS=$'\t' read -r destination source; do
+    if [[ ( "${dir}" == "${destination}" || "${dir}" == "${destination%/}/"* ) \
+      && "${#destination}" -gt "${#match}" ]]; then
+      match="${destination}"
+      match_source="${source}"
+    fi
+  done < <(docker inspect --format '{{range .Mounts}}{{.Destination}}{{"\t"}}{{.Source}}{{"\n"}}{{end}}' "${container}")
+
+  if [[ -z "${match}" ]]; then
+    # Nothing to back up, e.g. the articles are stored in the database
+    if ! "$@" test -d "${dir}"; then
+      return 0
+    fi
+    echo "Article directory '${dir}' is not stored on a volume and will be lost when the container is recreated" >&2
+    return 1
+  fi
+
+  echo "${match_source}${dir#"${match}"}"
+}
+
+#######################################
+# Prints the path of the OTOBO home on this host, the source of the /opt/otobo mount of the container.
+# Arguments:
+#   Profile name
+# Returns:
+#   1 if the OTOBO home can't be found
+#######################################
+function backupctl::otobo::host_home {
+  local -r profile="${1}"
+  local container
+  local home
+
+  container="$(backupctl::config::get "profiles.${profile}.container")" || return 1
+  backupctl::otobo::check_container "${container}" || return 1
+
+  home="$(docker inspect --format \
+    '{{range .Mounts}}{{if eq .Destination "/opt/otobo"}}{{.Source}}{{end}}{{end}}' "${container}")"
+  if [[ -z "${home}" ]]; then
+    echo "Container '${container}' has no volume mounted at /opt/otobo" >&2
+    return 1
+  fi
+
+  if [[ ! -f "${home}/Kernel/Config.pm" || ! -d "${home}/var" ]]; then
+    echo "No OTOBO installation found in '${home}'" >&2
+    return 1
+  fi
+
+  echo "${home}"
+}
+
+# Backs up the directory of a 'dir' profile.
+function backupctl::backup::dir {
+  local -r profile="${1}"
+  local path
+  local status
+
+  path="$(backupctl::config::get "profiles.${profile}.path")" || return 1
+
+  if [[ ! -e "${path}" ]]; then
+    echo "Path '${path}' doesn't exist" >&2
+    return 1
+  fi
+
+  restic backup --host "${BACKUPCTL_HOST}" --tag "${profile}" "${path}"
+  status=$?
+
+  # Exit code 3: snapshot was saved, but some files couldn't be read
+  if [[ "${status}" -eq 3 ]]; then
+    echo "Some files in '${path}' couldn't be read, the snapshot is incomplete" >&2
+  fi
+
+  return "${status}"
+}
+
+#######################################
+# Backs up an OTOBO installation as one backup run: the database is streamed into one
+# snapshot, the files into a second one, both are linked by a 'run-…' tag. If a part fails,
+# the whole run is removed again, unless only some files couldn't be read.
+# Globals:
+#   BACKUPCTL_OTOBO_PATHS
+# Arguments:
+#   Profile name
+# Returns:
+#   1 if the backup failed or is incomplete
+#######################################
+function backupctl::backup::otobo {
+  local -r profile="${1}"
+  local -a runner=()
+  local -a db=()
+  local -a paths=()
+  local run
+  local home
+  local path
+  local article_dir
+  local article_failed=0
+  local database_snapshot
+  local files_snapshot
+  local status
+
+  mapfile -t runner < <(backupctl::otobo::runner "${profile}")
+  if [[ "${#runner[@]}" -eq 0 ]]; then
+    return 1
+  fi
+
+  home="$(backupctl::otobo::host_home "${profile}")" || return 1
+
+  # db: host, database, user, password
+  mapfile -t db < <(backupctl::otobo::db_settings "${runner[@]}")
+  if [[ "${#db[@]}" -ne 4 ]]; then
+    return 1
+  fi
+
+  run="run-$(date -u +%Y%m%dT%H%M%SZ)"
+
+  echo "Backing up database '${db[1]}' on '${db[0]}'"
+  database_snapshot="$(MYSQL_PWD="${db[3]}" backupctl::restic::backup_stdin "${profile}.sql" \
+    --tag "${profile}" --tag database --tag "${run}" -- \
+    "${runner[@]}" mysqldump --host="${db[0]}" --user="${db[2]}" \
+    --default-character-set=utf8mb4 --max-allowed-packet=1G \
+    --single-transaction --no-tablespaces "${db[1]}")" || return 1
+
+  for path in "${BACKUPCTL_OTOBO_PATHS[@]}"; do
+    if [[ -e "${home}/${path}" ]]; then
+      paths+=("${home}/${path}")
+    fi
+  done
+
+  # Articles outside of var/ are added to the files, if they can't be backed up only they are skipped
+  if ! article_dir="$(backupctl::otobo::article_dir "${profile}" "${runner[@]}")"; then
+    echo "Skipping the article directory, ${run} won't contain these articles" >&2
+    article_failed=1
+  elif [[ -n "${article_dir}" && -d "${article_dir}" \
+    && "${article_dir}" != "${home}/var" && "${article_dir}" != "${home}/var/"* ]]; then
+    echo "Articles are stored outside of var/ in ${article_dir}"
+    paths+=("${article_dir}")
+  fi
+
+  echo "Backing up files in ${home}"
+  files_snapshot="$(backupctl::restic::backup_files \
+    --tag "${profile}" --tag files --tag "${run}" -- "${paths[@]}")"
+  status=$?
+
+  # Exit code 3: snapshot was saved, but some files couldn't be read. The run is kept,
+  # so a single unreadable file doesn't prevent every backup.
+  if [[ "${status}" -eq 3 ]]; then
+    echo "Some files couldn't be read, ${run} is incomplete" >&2
+    return 1
+  fi
+
+  if [[ "${status}" -ne 0 ]]; then
+    echo "Backing up the files failed with exit code ${status}, removing ${run}" >&2
+    if ! restic forget --quiet "${database_snapshot}" ${files_snapshot:+"${files_snapshot}"} >/dev/null; then
+      echo "Couldn't remove the snapshots of ${run}, remove them manually" >&2
+    fi
+    return 1
+  fi
+
+  echo "Saved ${run} (database ${database_snapshot:0:8}, files ${files_snapshot:0:8})"
+
+  if [[ "${article_failed}" -eq 1 ]]; then
+    return 1
+  fi
+}
+
+#######################################
+# Restores the directories of a snapshot, either to their original location or into a target directory.
+# Arguments:
+#   Snapshot ID
+#   Target directory, empty for the original location
+#   Assume yes (0 or 1)
+#   Paths contained in the snapshot
+# Returns:
+#   1 if the restore failed or wasn't confirmed
+#######################################
+function backupctl::restore::dir {
+  local -r snapshot="${1}"
+  local -r target="${2}"
+  local -r assume_yes="${3}"
+  shift 3
+
+  if [[ -n "${target}" ]]; then
+    restic restore "${snapshot}" --target "${target}" || return 1
+    echo "Restored $* into ${target}"
+    return 0
+  fi
+
+  if ! backupctl::util::confirm "Overwrite existing files in $* with snapshot ${snapshot:0:8}? Files that are not part of the snapshot are kept." "${assume_yes}"; then
+    echo "Aborted" >&2
+    return 1
+  fi
+
+  # The snapshot contains absolute paths, so restoring into / restores the original location
+  restic restore "${snapshot}" --target /
+}
+
+#######################################
+# Restores a backup run of an 'otobo' profile, or only writes it into a target directory.
+# The files are restored into the current OTOBO home, even if the backup was made from a
+# different path, then the database is imported with the credentials of the restored config.
+# Arguments:
+#   Profile name
+#   'latest', run or snapshot ID
+#   Target directory, empty to restore into the OTOBO installation
+#   Restore files (0 or 1)
+#   Restore database (0 or 1)
+#   Assume yes (0 or 1)
+# Returns:
+#   1 if the restore failed or wasn't confirmed
+#######################################
+function backupctl::restore::otobo {
+  local -r profile="${1}"
+  local -r selector="${2}"
+  local -r target="${3}"
+  local -r files="${4}"
+  local -r database="${5}"
+  local -r assume_yes="${6}"
+  local -a run=()
+  local -a runner=()
+  local -a db=()
+  local -a status=()
+  local home
+  local article_dir
+  local output
+  local what
+  local failed=0
+
+  # run: name, files snapshot, database snapshot, OTOBO home in the snapshot, dump in the
+  # snapshot, article directory outside of the OTOBO home in the snapshot or '-'
+  mapfile -t run < <(backupctl::restic::find_run "${profile}" "${selector}")
+  if [[ "${#run[@]}" -ne 6 ]]; then
+    return 1
+  fi
+
+  echo "==> Restoring ${run[0]} of profile '${profile}'"
+
+  # Only write the backup into the target directory
+  if [[ -n "${target}" ]]; then
+    if [[ "${files}" -eq 1 ]]; then
+      restic restore "${run[1]}:${run[3]}" --target "${target}" || return 1
+      echo "Files written to ${target}"
+
+      if [[ "${run[5]}" != "-" ]]; then
+        restic restore "${run[1]}:${run[5]}" --target "${target%/}/ArticleDataDir" || return 1
+        echo "Articles written to ${target%/}/ArticleDataDir"
+      fi
+    fi
+
+    if [[ "${database}" -eq 1 ]]; then
+      output="${target%/}/${run[4]##*/}"
+      mkdir --parents --mode 700 "${target}" || return 1
+
+      if [[ -e "${output}" ]] && ! backupctl::util::confirm "Overwrite ${output}?" "${assume_yes}"; then
+        echo "Aborted" >&2
+        return 1
+      fi
+
+      # The dump contains all data of the database, so only root may read it
+      if ! (umask 077 && restic dump "${run[2]}" "${run[4]}" > "${output}"); then
+        rm -f "${output}"
+        echo "Writing the dump failed" >&2
+        return 1
+      fi
+      echo "Dump written to ${output}"
+    fi
+    return 0
+  fi
+
+  mapfile -t runner < <(backupctl::otobo::runner "${profile}")
+  if [[ "${#runner[@]}" -eq 0 ]]; then
+    return 1
+  fi
+  home="$(backupctl::otobo::host_home "${profile}")" || return 1
+
+  if [[ "${files}" -eq 1 && "${database}" -eq 1 ]]; then
+    what="the files in ${home} and the database"
+  elif [[ "${files}" -eq 1 ]]; then
+    what="the files in ${home}"
+  else
+    what="the database"
+  fi
+
+  echo "Stop the OTOBO daemon and make sure nobody uses OTOBO during the restore."
+  echo "The web and database containers must keep running, the restore uses them."
+  if ! backupctl::util::confirm "Overwrite ${what} with ${run[0]}? Files and tables that are not part of the backup are kept." "${assume_yes}"; then
+    echo "Aborted" >&2
+    return 1
+  fi
+
+  # Files first, the database import uses the credentials of the restored Kernel/Config.pm
+  if [[ "${files}" -eq 1 ]]; then
+    echo "Restoring files into ${home}"
+    if ! restic restore "${run[1]}:${run[3]}" --target "${home}"; then
+      echo "Restoring the files failed" >&2
+      return 1
+    fi
+
+    # Articles go to the article directory of the restored configuration, translated to this host
+    if [[ "${run[5]}" != "-" ]]; then
+      article_dir="$(backupctl::otobo::article_dir "${profile}" "${runner[@]}")" || return 1
+      if [[ -z "${article_dir}" ]]; then
+        echo "Can't determine the article directory to restore the articles into" >&2
+        return 1
+      fi
+
+      echo "Restoring articles into ${article_dir}"
+      if ! restic restore "${run[1]}:${run[5]}" --target "${article_dir}"; then
+        echo "Restoring the articles failed" >&2
+        return 1
+      fi
+    fi
+  fi
+
+  if [[ "${database}" -eq 1 ]]; then
+    # Read after restoring the files, so the credentials of the restored config are used
+    mapfile -t db < <(backupctl::otobo::db_settings "${runner[@]}")
+    if [[ "${#db[@]}" -ne 4 ]]; then
+      return 1
+    fi
+
+    echo "Importing database '${db[1]}' on '${db[0]}'"
+    restic dump "${run[2]}" "${run[4]}" \
+      | MYSQL_PWD="${db[3]}" "${runner[@]}" mysql --host="${db[0]}" --user="${db[2]}" \
+        --default-character-set=utf8mb4 --max-allowed-packet=1G "${db[1]}"
+    status=("${PIPESTATUS[@]}")
+
+    if [[ "${status[0]}" -ne 0 ]]; then
+      echo "Reading the dump from snapshot ${run[2]:0:8} failed, the database may be partially restored" >&2
+      return 1
+    fi
+
+    if [[ "${status[1]}" -ne 0 ]]; then
+      echo "Importing the dump failed with exit code ${status[1]}" >&2
+      return 1
+    fi
+  fi
+
+  # The configuration in the database and the cache don't match the restored state anymore
+  echo "Rebuilding the configuration and deleting the cache"
+  if ! "${runner[@]}" bin/otobo.Console.pl Maint::Config::Rebuild; then
+    failed=1
+  fi
+  if ! "${runner[@]}" bin/otobo.Console.pl Maint::Cache::Delete; then
+    failed=1
+  fi
+
+  if [[ "${failed}" -eq 1 ]]; then
+    echo "Restored ${run[0]}, but rebuilding the configuration or deleting the cache failed, run it manually" >&2
+    return 1
+  fi
+
+  echo "Restored ${run[0]}"
+}
+
+#######################################
+# Removes old backup runs of an 'otobo' profile. Which runs are kept is decided by restic based
+# on the database snapshots, then all snapshots of the other runs are removed, so files and
+# database are always kept as a pair. File snapshots without database part are removed as well.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   Profile name
+#   Dry run (0 or 1)
+#   Snapshots of the profile as JSON
+#   Retention policy as restic options
+# Returns:
+#   1 if removing failed
+#######################################
+function backupctl::forget::runs {
+  local -r profile="${1}"
+  local -r dry_run="${2}"
+  local -r json="${3}"
+  local -a remove=()
+  local -a runs=()
+  local plan
+  local kept
+
+  shift 3
+
+  if ! plan="$(restic forget --host "${BACKUPCTL_HOST}" --tag "${profile},database" \
+    --group-by host --dry-run --json "$@")"; then
+    echo "Applying the retention policy failed" >&2
+    return 1
+  fi
+
+  mapfile -t runs < <(yq -r '[.[].remove // [] | .[].tags[] | select(startswith("run-"))] | unique | .[]' <<< "${plan}")
+  kept="$(yq -r '[.[].keep // [] | length] | add // 0' <<< "${plan}")"
+
+  # All snapshots of removed runs plus file snapshots whose run has no database snapshot
+  mapfile -t remove < <(yq -r --arg runs "$(printf '%s\n' "${runs[@]}")" '
+    ($runs | split("\n") | map(select(. != ""))) as $removed
+    | [.[] | select(.tags | index("database")) | .tags[] | select(startswith("run-"))] as $complete
+    | .[]
+    | ((.tags // []) | map(select(startswith("run-"))) | .[0]) as $run
+    | select($run != null and (($removed | index($run)) or ($complete | index($run) | not)))
+    | .id' <<< "${json}")
+
+  echo "Keeping ${kept} runs, removing ${#runs[@]} runs (${#remove[@]} snapshots)"
+  if [[ "${#runs[@]}" -gt 0 ]]; then
+    printf '  %s\n' "${runs[@]}"
+  fi
+
+  if [[ "${dry_run}" -eq 1 || "${#remove[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  restic forget --quiet "${remove[@]}"
+}
+
+# Lists all configured backup profiles with their type and target.
+function backupctl::cmd::profiles {
+  local -a rows=()
+  local row
+  local name
+  local type
+  local target
+  local width=4
+
+  while [[ "$#" -gt 0 ]]; do
+    case "${1}" in
+      -h | --help)
+        backupctl::usage::profiles
         exit 0
         ;;
-    *)
-        backupctl::usage "Unknown command: $1"
+      *)
+        backupctl::usage::profiles "Unknown parameter: ${1}"
         exit 1
         ;;
     esac
+  done
+
+  backupctl::util::preflight
+  backupctl::config::load || exit 1
+
+  # One row per profile: name, type and target (path or container)
+  mapfile -t rows < <(yq -r '
+    .profiles | to_entries[]
+    | .key as $name | .value
+    | if type != "object" then [$name, "-", "-"]
+      elif .type == "dir" then [$name, .type, (.path // "-")]
+      elif .type == "otobo" then [$name, .type, (.container // "-")]
+      else [$name, (.type // "-"), "-"]
+      end
+    | @tsv' "${BACKUPCTL_CONFIG}")
+
+  for row in "${rows[@]}"; do
+    name="${row%%$'\t'*}"
+    if [[ "${#name}" -gt "${width}" ]]; then
+      width="${#name}"
+    fi
+  done
+
+  printf "%-${width}s  %-6s  %s\n" "NAME" "TYPE" "TARGET"
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r name type target <<< "${row}"
+    printf "%-${width}s  %-6s  %s\n" "${name}" "${type}" "${target}"
+  done
 }
 
-# Fills the given array with all configured backup profiles
-function backupctl::config::profiles {
-  local -r file="backupctl.yml"
-  local -n profiles=${1}
-  mapfile -t profiles < <(yq ".profiles | keys | .[]" ${file})
+# Lists all snapshots of a backup profile on this host, for 'otobo' profiles one line per run.
+function backupctl::cmd::snapshots {
+  local profile=""
+  local json
+  local output
+
+  while [[ "$#" -gt 0 ]]; do
+    case "${1}" in
+      -h | --help)
+        backupctl::usage::snapshots
+        exit 0
+        ;;
+      -*)
+        backupctl::usage::snapshots "Unknown parameter: ${1}"
+        exit 1
+        ;;
+      *)
+        if [[ -n "${profile}" ]]; then
+          backupctl::usage::snapshots "Only one PROFILE is allowed"
+          exit 1
+        fi
+        profile="${1}"
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "${profile}" ]]; then
+    backupctl::usage::snapshots "PROFILE must be given"
+    exit 1
+  fi
+
+  # Snapshots of profiles removed from the config can still be listed, so only the name is checked
+  backupctl::config::check_profile_name "${profile}" || exit 1
+
+  backupctl::util::preflight
+  backupctl::config::load || exit 1
+  backupctl::restic::env || exit 1
+
+  json="$(backupctl::restic::snapshots_json "${profile}")" || exit 1
+
+  if [[ "$(yq -r 'length' <<< "${json}")" -eq 0 ]]; then
+    echo "No snapshots found for profile '${profile}' on host '${BACKUPCTL_HOST}'" >&2
+    exit 0
+  fi
+
+  if backupctl::restic::is_run_based "${json}"; then
+    printf "%-19s  %-20s  %-8s  %-8s\n" "TIME" "RUN" "FILES" "DATABASE"
+    yq -r "${BACKUPCTL_JQ_RUNS}"' | .[]
+      | [(.time[0:19] | sub("T"; " ")), .run,
+         ((.files.id // "-")[0:8]), ((.database.id // "-")[0:8])]
+      | @tsv' <<< "${json}" \
+      | while IFS=$'\t' read -r -a output; do
+        printf "%-19s  %-20s  %-8s  %-8s\n" "${output[@]}"
+      done
+    exit 0
+  fi
+
+  restic snapshots --host "${BACKUPCTL_HOST}" --tag "${profile}" || exit 1
 }
 
 function backupctl::cmd::backup {
-  local -r file="backupctl.yml"
   local all=0
   local -a profiles=()
+  local -a failed=()
+  local profile
   local type
 
   # Parse all parameters
@@ -209,12 +1402,10 @@ function backupctl::cmd::backup {
         ;;
       --all)
         all=1
-        # Fill array with all profiles
-        backupctl::config::backup profiles
-        shift 1
+        shift
         ;;
       -*)
-        backupctl::usage::backup "Unknown parameter: $1"
+        backupctl::usage::backup "Unknown parameter: ${1}"
         exit 1
         ;;
       *)
@@ -225,54 +1416,374 @@ function backupctl::cmd::backup {
   done
 
   # Check if both manual backup targets and '--all' are present
-  if [[ "${all}" -eq 1 ]] && [[ -n "${profiles}" ]]; then
+  if [[ "${all}" -eq 1 && "${#profiles[@]}" -gt 0 ]]; then
     backupctl::usage::backup "PROFILE and '--all' are mutually exclusive"
     exit 1
   fi
 
-  # Check if a target or 'all' is given
-  if [[ ${all} -eq 0 ]] && [[ -z ${profiles} ]]; then
+  # Check if a target or '--all' is given
+  if [[ "${all}" -eq 0 && "${#profiles[@]}" -eq 0 ]]; then
     backupctl::usage::backup "Either PROFILE or '--all' must be given"
     exit 1
   fi
 
-  # Loop through all backup targets
-  for i in "${profiles[@]}"
-  do
+  backupctl::util::preflight
+  backupctl::util::lock
+  backupctl::config::load || exit 1
+  backupctl::restic::env || exit 1
+  backupctl::restic::init_repo || exit 1
 
-    # Check if profile exists in config
-    if ! yq -e ".profiles | has(\"${i}\")" "${file}" >/dev/null; then
-      echo "Profile '${i}' doesn't exist in config file. Skipping..."
+  # Fill array with all profiles
+  if [[ "${all}" -eq 1 ]]; then
+    mapfile -t profiles < <(backupctl::config::profiles)
+  fi
+
+  # Loop through all backup targets, a failing profile doesn't stop the others
+  for profile in "${profiles[@]}"; do
+    echo "==> Backing up profile '${profile}'"
+
+    if ! backupctl::config::validate_profile "${profile}"; then
+      failed+=("${profile}")
       continue
     fi
 
-    # Parse type from config
-    if ! yq -e ".profiles.${i} | has(\"type\")" "${file}" >/dev/null; then
-      echo "Type is required for profile '${i}'. Skipping..."
-      continue
-    fi
+    type="$(backupctl::config::get "profiles.${profile}.type")"
 
-    type=$(yq ".profiles.${i}.type" "${file}")
-
-    # Check required parameters depending on the type
     case "${type}" in
       dir)
+        backupctl::backup::dir "${profile}"
         ;;
-      postgres)
-        ;;
-      mariadb)
-        ;;
-      *)
-        echo "Invalid type '${type}' for profile '${i}'. Skipping..."
-        continue
+      otobo)
+        backupctl::backup::otobo "${profile}"
         ;;
     esac
 
+    if [[ "$?" -ne 0 ]]; then
+      failed+=("${profile}")
+    fi
   done
 
+  echo
+  echo "Backed up $(( ${#profiles[@]} - ${#failed[@]} )) of ${#profiles[@]} profiles"
+
+  if [[ "${#failed[@]}" -gt 0 ]]; then
+    echo "Failed: ${failed[*]}" >&2
+    exit 1
+  fi
+}
+
+#######################################
+# Restores a snapshot of a 'dir' profile or a backup run of an 'otobo' profile.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   PROFILE [SNAPSHOT], [--target DIR] [--files-only] [--database-only] [-y]
+# Returns:
+#   Exits with 1 if the restore failed or wasn't confirmed
+#######################################
+function backupctl::cmd::restore {
+  local profile=""
+  local snapshot=""
+  local target=""
+  local files_only=0
+  local database_only=0
+  local assume_yes=0
+  local -a found=()
+  local type
+
+  # Parse all parameters
+  while [[ "$#" -gt 0 ]]; do
+    case "${1}" in
+      -h | --help)
+        backupctl::usage::restore
+        exit 0
+        ;;
+      --target)
+        if [[ -z "${2:-}" ]]; then
+          backupctl::usage::restore "Option '--target' requires a DIR"
+          exit 1
+        fi
+        target="${2}"
+        shift 2
+        ;;
+      --files-only)
+        files_only=1
+        shift
+        ;;
+      --database-only)
+        database_only=1
+        shift
+        ;;
+      -y | --yes)
+        assume_yes=1
+        shift
+        ;;
+      -*)
+        backupctl::usage::restore "Unknown parameter: ${1}"
+        exit 1
+        ;;
+      *)
+        if [[ -z "${profile}" ]]; then
+          profile="${1}"
+        elif [[ -z "${snapshot}" ]]; then
+          snapshot="${1}"
+        else
+          backupctl::usage::restore "Too many arguments: ${1}"
+          exit 1
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "${profile}" ]]; then
+    backupctl::usage::restore "PROFILE must be given"
+    exit 1
+  fi
+
+  if [[ "${files_only}" -eq 1 && "${database_only}" -eq 1 ]]; then
+    backupctl::usage::restore "'--files-only' and '--database-only' are mutually exclusive"
+    exit 1
+  fi
+
+  backupctl::util::preflight
+  backupctl::util::lock
+  backupctl::config::load || exit 1
+  backupctl::restic::env || exit 1
+  backupctl::config::validate_profile "${profile}" || exit 1
+
+  type="$(backupctl::config::get "profiles.${profile}.type")"
+
+  case "${type}" in
+    dir)
+      if [[ "${files_only}" -eq 1 || "${database_only}" -eq 1 ]]; then
+        backupctl::usage::restore "'--files-only' and '--database-only' are only allowed for 'otobo' profiles"
+        exit 1
+      fi
+
+      # First line is the full ID, the following lines are the paths in the snapshot
+      mapfile -t found < <(backupctl::restic::find_snapshot "${profile}" "${snapshot:-latest}")
+      if [[ "${#found[@]}" -lt 2 ]]; then
+        exit 1
+      fi
+
+      echo "==> Restoring snapshot ${found[0]:0:8} of profile '${profile}'"
+      backupctl::restore::dir "${found[0]}" "${target}" "${assume_yes}" "${found[@]:1}" || exit 1
+      ;;
+    otobo)
+      backupctl::restore::otobo "${profile}" "${snapshot:-latest}" "${target}" \
+        "$(( ! database_only ))" "$(( ! files_only ))" "${assume_yes}" || exit 1
+      ;;
+  esac
+}
+
+#######################################
+# Removes old snapshots of the given profiles according to the retention policy,
+# then removes the data no snapshot references anymore.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   PROFILE... or --all, [--keep COUNT] [--dry-run]
+# Returns:
+#   Exits with 1 if at least one profile failed
+#######################################
+function backupctl::cmd::forget {
+  local all=0
+  local dry_run=0
+  local keep=""
+  local -a profiles=()
+  local -a policy=()
+  local -a dry_run_option=()
+  local -a failed=()
+  local profile
+  local json
+
+  # Parse all parameters
+  while [[ "$#" -gt 0 ]]; do
+    case "${1}" in
+      -h | --help)
+        backupctl::usage::forget
+        exit 0
+        ;;
+      --all)
+        all=1
+        shift
+        ;;
+      --keep)
+        if [[ ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+          backupctl::usage::forget "Option '--keep' requires a positive COUNT"
+          exit 1
+        fi
+        keep="${2}"
+        shift 2
+        ;;
+      --dry-run)
+        dry_run=1
+        shift
+        ;;
+      -*)
+        backupctl::usage::forget "Unknown parameter: ${1}"
+        exit 1
+        ;;
+      *)
+        profiles+=("${1}")
+        shift
+        ;;
+    esac
+  done
+
+  # Check if both manual backup targets and '--all' are present
+  if [[ "${all}" -eq 1 && "${#profiles[@]}" -gt 0 ]]; then
+    backupctl::usage::forget "PROFILE and '--all' are mutually exclusive"
+    exit 1
+  fi
+
+  # Check if a target or '--all' is given
+  if [[ "${all}" -eq 0 && "${#profiles[@]}" -eq 0 ]]; then
+    backupctl::usage::forget "Either PROFILE or '--all' must be given"
+    exit 1
+  fi
+
+  backupctl::util::preflight
+  backupctl::util::lock
+  backupctl::config::load || exit 1
+  backupctl::restic::env || exit 1
+
+  # '--keep' replaces the configured retention policy
+  if [[ -n "${keep}" ]]; then
+    policy=(--keep-last "${keep}")
+  else
+    mapfile -t policy < <(backupctl::config::retention_options)
+  fi
+
+  # Without a policy restic wouldn't remove anything, so this is most likely a configuration error
+  if [[ "${#policy[@]}" -eq 0 ]]; then
+    echo "No retention policy configured, set 'retention' in ${BACKUPCTL_CONFIG} or use '--keep'" >&2
+    exit 1
+  fi
+
+  if [[ "${dry_run}" -eq 1 ]]; then
+    dry_run_option=(--dry-run)
+  fi
+
+  # Fill array with all profiles
+  if [[ "${all}" -eq 1 ]]; then
+    mapfile -t profiles < <(backupctl::config::profiles)
+  fi
+
+  # Loop through all backup targets, profiles removed from the config can be cleaned up as well
+  for profile in "${profiles[@]}"; do
+    echo "==> Removing old versions of profile '${profile}'"
+
+    if ! backupctl::config::check_profile_name "${profile}" \
+      || ! json="$(backupctl::restic::snapshots_json "${profile}")"; then
+      failed+=("${profile}")
+      continue
+    fi
+
+    # 'otobo' profiles keep or remove whole backup runs, the type is taken from the snapshots,
+    # so profiles that were removed from the configuration are handled correctly as well
+    if backupctl::restic::is_run_based "${json}"; then
+      if ! backupctl::forget::runs "${profile}" "${dry_run}" "${json}" "${policy[@]}"; then
+        failed+=("${profile}")
+      fi
+      continue
+    fi
+
+    # Group by tag, so a changed path or file name doesn't split the versions of a profile
+    if ! restic forget --host "${BACKUPCTL_HOST}" --tag "${profile}" --group-by host,tags \
+      "${policy[@]}" "${dry_run_option[@]}"; then
+      failed+=("${profile}")
+    fi
+  done
+
+  # Prune once for all profiles, it has to read the whole repository
+  if [[ "${dry_run}" -eq 0 && "${#failed[@]}" -lt "${#profiles[@]}" ]]; then
+    echo "==> Removing unused data from the repository"
+    if ! restic prune; then
+      echo "Removing unused data failed" >&2
+      exit 1
+    fi
+  fi
+
+  if [[ "${#failed[@]}" -gt 0 ]]; then
+    echo "Failed: ${failed[*]}" >&2
+    exit 1
+  fi
+}
+
+#######################################
+# Removes all snapshots of this host from the repository and frees the storage.
+# Globals:
+#   BACKUPCTL_HOST
+# Arguments:
+#   [-y]
+# Returns:
+#   Exits with 1 if removing failed or wasn't confirmed
+#######################################
+function backupctl::cmd::prune {
+  local assume_yes=0
+  local -a snapshots=()
+  local json
+
+  # Parse all parameters
+  while [[ "$#" -gt 0 ]]; do
+    case "${1}" in
+      -h | --help)
+        backupctl::usage::prune
+        exit 0
+        ;;
+      -y | --yes)
+        assume_yes=1
+        shift
+        ;;
+      *)
+        backupctl::usage::prune "Unknown parameter: ${1}"
+        exit 1
+        ;;
+    esac
+  done
+
+  backupctl::util::preflight
+  backupctl::util::lock
+  backupctl::config::load || exit 1
+  backupctl::restic::env || exit 1
+
+  if ! json="$(restic snapshots --json --host "${BACKUPCTL_HOST}")"; then
+    echo "Can't read snapshots from repository ${RESTIC_REPOSITORY}" >&2
+    exit 1
+  fi
+
+  mapfile -t snapshots < <(yq -r '.[].id' <<< "${json}")
+
+  if [[ "${#snapshots[@]}" -eq 0 ]]; then
+    echo "No snapshots found for host '${BACKUPCTL_HOST}'"
+    exit 0
+  fi
+
+  echo "Repository ${RESTIC_REPOSITORY} contains for host '${BACKUPCTL_HOST}':"
+  yq -r 'group_by(.tags[0]) | .[] | "  \(.[0].tags[0] // "-"): \(length) snapshots"' <<< "${json}"
+
+  if ! backupctl::util::confirm "Remove all ${#snapshots[@]} snapshots? This cannot be undone." "${assume_yes}"; then
+    echo "Aborted" >&2
+    exit 1
+  fi
+
+  echo "==> Removing ${#snapshots[@]} snapshots"
+  if ! restic forget "${snapshots[@]}"; then
+    echo "Removing the snapshots failed" >&2
+    exit 1
+  fi
+
+  echo "==> Removing unused data from the repository"
+  if ! restic prune; then
+    echo "Removing unused data failed" >&2
+    exit 1
+  fi
 }
 
 # make this script sourceable
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  set -o nounset -o pipefail
   backupctl::main "$@"
 fi

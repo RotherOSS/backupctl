@@ -1,22 +1,44 @@
+# Example configuration for backupctl.
+# Install as /etc/backupctl/backupctl.yml (owner root:root, mode 600), it contains secrets.
+
+storage:
+  # S3 endpoint without scheme (https is used), e.g. s3.eu-central-1.amazonaws.com
+  endpoint: s3.example.com
+  bucket: backups
+  # The repository path is built automatically: s3:<endpoint>/<bucket>/<host>
+  # 'host' is optional and defaults to the FQDN ('hostname -f'). Set it to keep access to existing
+  # backups after the server was renamed or when restoring on a new server.
+  # host: otobo.example.com
+
+# Versions to keep when running 'backupctl forget', applies to all profiles.
+# Allowed: keep_last, keep_hourly, keep_daily, keep_weekly, keep_monthly, keep_yearly.
+# 'forget --keep COUNT' ignores this and keeps the last COUNT versions instead.
+retention:
+  keep_daily: 7
+  keep_weekly: 4
+  keep_monthly: 6
+
+# Profile names may contain letters, digits, '_' and '-'. 'files', 'database' and 'run-…' are reserved.
 profiles:
-  file_test:
-    # Type 'dir' uses 'path' to specify the target. 'container' is optional.
-    type: dir
-    path: /opt/otobo/otobo-docker
-
-  postgres_test:
-    # Type 'postgres' uses 'database' to specify the target database name. 'container' is optional if DB is inside docker.
-    type: postgres
+  otobo:
+    # Type 'otobo' backs up an OTOBO Docker installation: the database and the files
+    # Kernel/Config.pm, Kernel/Config/Files, Custom, var and the article directory, if it is
+    # outside of var. The database credentials are read from Kernel/Config.pm, only MySQL/MariaDB
+    # with an unencrypted password is supported.
+    type: otobo
+    # Name of the OTOBO web container (required), the dump runs inside it.
+    # The OTOBO home on the host is determined from the volume mounted at /opt/otobo.
     container: otobo-web-1
-    database: otobo
 
-  mariadb_test:
-    # Type 'mariadb' uses 'database' to specitfy the target database name. 'container' is optional if DB is inside docker.
-    type: mariadb
-    database: otobo
+  otobo_docker_compose:
+    # Type 'dir' backs up a directory on the host. 'path' is required.
+    # Keeps the docker-compose files and .env of the OTOBO installation.
+    type: dir
+    path: /opt/otobo-docker
 
 credentials:
-  encryption_secret: Test123
-  # These credentials need to be configured on the S3 storage
-  s3_username: testuser
-  s3_password: MySecurePW!
+  # Password for the restic repository. Without it, backups can't be restored, store it safely!
+  encryption_secret: CHANGE_ME
+  # S3 access key and secret, these need to be configured on the S3 storage
+  s3_username: CHANGE_ME
+  s3_password: CHANGE_ME

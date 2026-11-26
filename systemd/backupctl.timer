@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily backup with backupctl
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+# Spread the load on a shared S3 storage when many servers back up at the same time
+RandomizedDelaySec=1h
+# Run a missed backup after the server was down at the scheduled time
+Persistent=true
+
+[Install]
+WantedBy=timers.target
