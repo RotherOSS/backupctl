@@ -4,9 +4,10 @@
 storage:
   # S3 endpoint without scheme (https is used), e.g. s3.eu-central-1.amazonaws.com
   endpoint: s3.example.com
-  bucket: backups
-  # The repository path is built automatically: s3:<endpoint>/<bucket>/<host>
-  # 'host' is optional and defaults to the FQDN ('hostname -f'). Set it to keep access to existing
+  # Each server needs its own bucket, the restic repository is stored directly in it.
+  bucket: otobo-example-com
+  # 'host' is optional and defaults to the FQDN ('hostname -f'). restic stores it with each
+  # snapshot and backupctl only uses snapshots of this host. Set it to keep access to existing
   # backups after the server was renamed or when restoring on a new server.
   # host: otobo.example.com
 

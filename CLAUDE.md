@@ -45,14 +45,17 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 - Kommentar über jeder Funktion: Einzeiler, bei komplexen Funktionen Google-Style-Block
 - Werte aus Funktionen über stdout zurückgeben, Aufrufer liest mit `mapfile -t arr < <(…)`
 - Skript bleibt sourcebar (Guard am Ende)
+- Bei Pipes `A | B` zuerst den Exit-Code von **B** (`PIPESTATUS[1]`) auswerten: Bricht B ab, scheitert
+  A danach mit SIGPIPE (141) und wäre sonst fälschlich die gemeldete Ursache (so beim Restore mit
+  „Access denied“ aufgefallen)
 
 ## Architektur-Entscheidungen
 
 | Thema | Entscheidung |
 |---|---|
 | Profiltypen | **`otobo` und `dir`**. Die Typen `postgres`/`mariadb` entfallen (Phase 7) |
-| Repo-Layout | Ein restic-Repo pro Host: `s3:<endpoint>/<bucket>/<host>`. Snapshots mit `--host <host> --tag <profil>` |
-| Host | Standard `hostname -f` (FQDN), überschreibbar mit `storage.host`. Wird in `BACKUPCTL_HOST` gespeichert |
+| Repo-Layout | **Ein Bucket pro Host**, das restic-Repo liegt direkt im Bucket: `s3:<endpoint>/<bucket>` (früher Unterordner `<bucket>/<host>`, auf Wunsch des Users geändert). Snapshots mit `--host <host> --tag <profil>` |
+| Host | Standard `hostname -f` (FQDN), überschreibbar mit `storage.host`. Wird in `BACKUPCTL_HOST` gespeichert. Nicht mehr Teil des Repo-Pfads, nur noch Snapshot-Host (`--host`) |
 | S3-Region | Keine, wird nicht gebraucht |
 | Profilnamen | Nur `[A-Za-z0-9_-]`, weil sie als restic-Tag und in Config-Pfaden mit Punkt verwendet werden |
 | Config-Prüfung | Unbekannte Keys in Profilen und in `retention` sind Fehler (Tippfehler fallen sofort auf). Globale Fehler brechen ab, ein ungültiges Profil wird nur übersprungen |
@@ -74,14 +77,14 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 | Umfang | `Kernel/Config.pm`, `Kernel/Config/Files/`, `Custom/`, `var/` und die Datenbank. Code und Pakete kommen aus Image bzw. Installation, Pakete stehen außerdem in der DB (`Admin::Package::ReinstallAll`) |
 | Docker | Nur Docker. Einziges Feld neben `type` ist `container` (Pflicht, der Web-Container, z. B. `otobo-web-1`) |
 | Dateien bei Docker | Host-Pfad von `/opt/otobo` dynamisch über `docker inspect` (Mount mit Destination `/opt/otobo`). restic sichert die Dateien **direkt auf dem Host** (schnell inkrementell, kein Streamen von 56 GB pro Nacht) |
-| DB-Typ und Login | **Dynamisch aus `Kernel::Config`** (`DatabaseDSN`, `DatabaseHost`, `Database`, `DatabaseUser`, `DatabasePw`). Dump und Import laufen mit den **OTOBO-Zugangsdaten** im Web-Container. Kein DB-Container-Name, kein Root-Passwort. **Nur MySQL/MariaDB mit unverschlüsseltem Passwort** (bewusst vereinfacht, sonst klarer Fehler) |
+| DB-Typ und Login | **Dynamisch aus `Kernel::Config`** (`DatabaseDSN`, `DatabaseHost`, `Database`, `DatabaseUser`, `DatabasePw`). **Dump und Import laufen als DB-root im DB-Container** (Entscheidung des Users, Variante B). Der DB-Container wird über die Compose-Labels gefunden (Service `db` im selben Projekt wie der Web-Container), das Root-Passwort kommt aus seiner Umgebung (`MARIADB_ROOT_PASSWORD`, sonst `MYSQL_ROOT_PASSWORD`). Aus `Config.pm` werden nur DB-Name, User und Passwort gebraucht. **Nur MySQL/MariaDB mit unverschlüsseltem Passwort** |
 | Snapshots | **Zwei Snapshots pro Lauf**, DB weiterhin gestreamt (kein Dump auf der Platte). Tags: `<profil>`, `files` bzw. `database`, `run-<UTC-Zeitstempel>`. Das Lauf-Tag verknüpft beide Teile |
 | Teilfehler | Schlägt ein Teil fehl, werden **beide** Snapshots des Laufs entfernt, das Profil gilt als fehlgeschlagen. Im Repo gibt es nur vollständige Läufe. **Ausnahme:** restic-Exit-Code 3 beim Datei-Teil (einzelne Dateien nicht lesbar) → Lauf bleibt erhalten, Profil zählt trotzdem als fehlgeschlagen (Meldung, `exit 1`). Eine dauerhaft unlesbare Datei soll nicht jedes Backup verhindern |
 | Retention | Auf Lauf-Ebene: Entscheidung anhand der DB-Snapshots (`forget --dry-run --json`), danach alle Snapshots der verworfenen Läufe entfernen. So bleiben Dateien und DB immer paarweise erhalten |
 | Restore | Standard: Dateien **und** DB einspielen, dann Cache leeren und Config neu bauen, nach Bestätigung. `--files-only`/`--database-only` schränken ein. `--target DIR` legt Dateien und Dump nur ab, ohne etwas einzuspielen |
 | Restore-Ziel | Immer ins **aktuelle** OTOBO-Home (aus dem `/opt/otobo`-Mount des Containers ermittelt), nicht in den Pfad aus dem Snapshot. So funktioniert auch der Umzug auf einen neuen Server bzw. ein anderes Volume |
 | Dienste | **backupctl hält nichts an.** Vor dem Restore Hinweis, Daemon/Webserver selbst zu stoppen. Danach `Maint::Cache::Delete` und `Maint::Config::Rebuild` |
-| DB-Import | Über die bestehende DB mit `mysql` (Dump ersetzt seine Tabellen). Tabellen, die nicht im Dump sind, bleiben |
+| DB-Import | Vorher als root: `CREATE DATABASE IF NOT EXISTS`, `CREATE USER IF NOT EXISTS` + `ALTER USER` mit dem Passwort aus der **wiederhergestellten** `Config.pm`, `GRANT`. Damit klappt der Restore auch auf einem frischen OTOBO ohne Installer. Danach Import über die bestehende DB (Dump ersetzt seine Tabellen, andere Tabellen bleiben) |
 | Artikel im Dateisystem | `Ticket::Article::Backend::MIMEBase::ArticleDataDir` wird aus `Kernel::Config` gelesen (Platzhalter wie `<OTOBO_CONFIG_Home>` ersetzt). Liegt es außerhalb von `<home>/var` und existiert, kommt es als zusätzlicher Pfad in den Datei-Snapshot, **unabhängig von `ArticleStorage`** (nach einem Backend-Wechsel liegen alte Artikel oft noch im alten Backend). Container-Pfad über den längsten passenden Mount in den Host-Pfad übersetzen. Kein Mount → nur dieses Verzeichnis überspringen, Rest sichern, Profil gilt als fehlgeschlagen (laut User kommt das normalerweise nicht vor). Restore: in das `ArticleDataDir` der **wiederhergestellten** Config |
 
 ## Config-Schema (Ziel ab Phase 7)
@@ -89,7 +92,7 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 ```yml
 storage:
   endpoint: s3.example.com        # ohne Schema → https, http://… für lokale Tests möglich
-  bucket: backups
+  bucket: otobo-example-com      # ein Bucket pro Host, Repo liegt direkt darin
   host: otobo.example.com         # optional, Standard: hostname -f
 
 retention:                        # gilt für alle Profile, Werte optional
@@ -129,22 +132,25 @@ Alle Kommandos brauchen root (`EUID` prüfen) und laden vorher die Config.
 
 ## OTOBO-Umgebung ermitteln (Phase 7)
 
-Alle OTOBO-Befehle laufen über den „Runner“ `docker exec -i -e MYSQL_PWD --user otobo --workdir /opt/otobo <container>`.
+OTOBO-Befehle (Perl, Console) laufen über den „Runner“ `docker exec -i --user otobo --workdir /opt/otobo <container>`.
+DB-Befehle laufen als root über `backupctl::otobo::db_root_command` im DB-Container.
 Das OTOBO-Home auf dem Host (für restic) liefert `docker inspect` (Mount mit Destination `/opt/otobo` → `Source`).
 
-**Bewusst einfach gehalten:** Perl liest im Runner nur `DatabaseDSN`, `DatabaseHost`, `Database`,
-`DatabaseUser` und `DatabasePw` aus `Kernel::Config` (`BACKUPCTL_OTOBO_DB_SETTINGS`, 5 Zeilen).
-Prüfen und `mysqldump`/`mysql` starten macht Bash (`backupctl::otobo::db_settings`). Das Passwort
-geht per `MYSQL_PWD` in die Umgebung (`MYSQL_PWD=… befehl`, bei Docker `docker exec -e MYSQL_PWD`
-ohne Wert), nie in eine Befehlszeile.
+**Bewusst einfach gehalten:** Perl liest im Web-Container nur `DatabaseDSN`, `DatabaseHost`,
+`Database`, `DatabaseUser` und `DatabasePw` aus `Kernel::Config` (`BACKUPCTL_OTOBO_DB_SETTINGS`).
+Prüfen macht Bash (`backupctl::otobo::db_settings`: nur `DBI:mysql`/`DBI:MariaDB`, kein `{…}`-Passwort,
+DB- und User-Name nur `[A-Za-z0-9_]`, weil sie im SQL als Bezeichner landen).
 
-| | Befehl | Datei im Snapshot |
+DB-Befehle laufen als root im DB-Container über `docker exec -i <db> sh -c '…'`. Das Skript im Container
+wählt `mariadb-dump`/`mysqldump` bzw. `mariadb`/`mysql` und setzt `MYSQL_PWD` aus
+`MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD` der Container-Umgebung. Das Root-Passwort verlässt den
+Container nie. Das Passwort des OTOBO-Users geht nur über stdin (SQL von `db_prepare_sql`).
+
+| | Befehl (als root, Standard-Optionen `--default-character-set=utf8mb4 --max-allowed-packet=1G`) | Datei im Snapshot |
 |---|---|---|
-| Dump | `mysqldump --host --user --default-character-set=utf8mb4 --max-allowed-packet=1G --single-transaction --no-tablespaces DB` | `/<profil>.sql` |
-| Import | `mysql --host --user --default-character-set=utf8mb4 --max-allowed-packet=1G DB` | |
-
-Port aus der DSN wird nicht ausgewertet (nur `DatabaseHost`). `mysqldump`/`mysql` gibt es auch bei
-MariaDB-Clients (bis mindestens 10.11).
+| Dump | `mariadb-dump --single-transaction --no-tablespaces DB` | `/<profil>.sql` |
+| Vorbereiten | `mariadb` mit SQL aus `backupctl::otobo::db_prepare_sql` | |
+| Import | `mariadb DB` | |
 
 ## Roadmap
 
@@ -196,7 +202,9 @@ MariaDB-Clients (bis mindestens 10.11).
 - [x] Typ `otobo` mit Pflichtfeld `container`, Typen `postgres`/`mariadb` entfernt,
       reservierte Profilnamen `files`, `database`, `run-…`. (Die zwischenzeitliche native Variante
       mit `runtime`/`home`/`runuser` wurde wieder entfernt, nur Docker wird unterstützt)
-- [x] `backupctl::otobo::runner`: `docker exec -i -e MYSQL_PWD --user otobo --workdir /opt/otobo <container>`
+- [x] `backupctl::otobo::runner`: `docker exec -i --user otobo --workdir /opt/otobo <container>`
+- [x] `backupctl::otobo::db_container`, `db_root_command`, `db_prepare_sql`: DB-Zugriff als root im DB-Container,
+      DB und User vor dem Import anlegen/angleichen (SQL mit Passwort über stdin, nie in einer Befehlszeile)
 - [x] `backupctl::otobo::host_home`: Docker über `docker inspect` (Mount `/opt/otobo`), prüft `Kernel/Config.pm` und `var`
 - [x] `BACKUPCTL_OTOBO_DB_SETTINGS` + `backupctl::otobo::db_settings`: Perl liest nur die 5 DB-Werte,
       Bash prüft (nur `DBI:mysql`/`DBI:MariaDB`, kein `{…}`-Passwort) und startet `mysqldump`/`mysql`.
@@ -265,11 +273,9 @@ Import) für lokale Tests durch Funktionen ersetzen, die z. B. `sh -c 'echo dump
 
 ## Offene Punkte (auf einem echten System prüfen)
 
-- Enthält das OTOBO-Web-Image `mysqldump` und `mysql`? (`backup.pl` nutzt sie dort, daher wahrscheinlich ja)
 - Lädt `Kernel::Config` per `perl -I. -IKernel/cpan-lib` im Container ohne Fehler?
 - Steht im Docker-Setup das DB-Passwort in `Config.pm` oder kommt es aus der Umgebung?
 - Gibt es im Web-Image den User `otobo` für `docker exec --user otobo`?
-- Darf der OTOBO-DB-User mit `--single-transaction --no-tablespaces` dumpen (ohne `PROCESS`-Recht)?
 - Restore als root: Stimmen Owner und Rechte der wiederhergestellten Dateien im Docker-Volume (UID 1000)?
 - Liefert `Kernel::Config->Get("Ticket::Article::Backend::MIMEBase::ArticleDataDir")` den SysConfig-Wert
   (aus `ZZZAAuto.pm`)? Löst OTOBO `<OTOBO_CONFIG_Home>` selbst auf? (backupctl ersetzt es sicherheitshalber selbst)
@@ -277,7 +283,7 @@ Import) für lokale Tests durch Funktionen ersetzen, die z. B. `sh -c 'echo dump
 Prüfbefehle für Docker:
 
 ```bash
-docker exec otobo-web-1 sh -c 'command -v mysqldump mysql perl'
+docker exec otobo-web-1 sh -c 'command -v perl'
 docker exec --user otobo -w /opt/otobo otobo-web-1 perl -I. -IKernel/cpan-lib -MKernel::Config -e '
   my $c = Kernel::Config->new;
   print "$_=", ($c->Get($_) // ""), "\n" for qw(DatabaseDSN DatabaseHost Database DatabaseUser);

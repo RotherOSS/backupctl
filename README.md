@@ -21,7 +21,7 @@ apt install -y yq restic
 install -m 755 backupctl /usr/local/sbin/backupctl
 
 install -d -m 700 /etc/backupctl
-install -m 600 backupctl.example.yml /etc/backupctl/backupctl.yml   # then edit it
+install -m 600 backupctl.yml /etc/backupctl/backupctl.yml   # then edit it
 
 install -m 644 systemd/backupctl.service systemd/backupctl.timer /etc/systemd/system/
 systemctl daemon-reload
@@ -31,18 +31,19 @@ systemctl enable --now backupctl.timer
 ## Configuration
 
 The configuration is read from `/etc/backupctl/backupctl.yml`, another file can be given with
-`backupctl --config PATH <command>`. See [backupctl.example.yml](backupctl.example.yml) for a commented example.
+`backupctl --config PATH <command>`. See [backupctl.yml](backupctl.yml) for a commented example.
 
 | Setting | Description |
 |---|---|
 | `storage.endpoint` | S3 endpoint, without scheme `https` is used |
-| `storage.bucket` | S3 bucket |
-| `storage.host` | Optional, defaults to `hostname -f`. Part of the repository path, set it after renaming a server or when restoring on a new server |
+| `storage.bucket` | S3 bucket, one per server. The repository is stored directly in it |
+| `storage.host` | Optional, defaults to `hostname -f`. Stored with each snapshot, only snapshots of this host are used. Set it after renaming a server or when restoring on a new server |
 | `retention.keep_*` | Versions kept by `forget`: `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`. Applies to all profiles |
 | `credentials.encryption_secret` | Password of the restic repository. **Without it no backup can be restored, store it safely outside the server** |
 | `credentials.s3_username`, `s3_password` | S3 access key and secret |
 
-Each server gets its own repository: `s3:<endpoint>/<bucket>/<host>`.
+Each server gets its own bucket, the repository is `s3:<endpoint>/<bucket>`. Never let two servers
+back up into the same bucket with the same `storage.host`.
 
 ### Profiles
 
@@ -51,12 +52,16 @@ Each server gets its own repository: `s3:<endpoint>/<bucket>/<host>`.
 | `otobo` | `container` (web container, e.g. `otobo-web-1`) | Database, `Kernel/Config.pm`, `Kernel/Config/Files`, `Custom`, `var` |
 | `dir` | `path` | the directory |
 
-For `otobo` profiles the database credentials are read from `Kernel/Config.pm`. Only MySQL/MariaDB
-with an unencrypted password is supported. The dump runs in the web container with the OTOBO
-database user, so no database root password is needed. The OTOBO home on the host is determined
-from the volume mounted at `/opt/otobo`.
-The password is passed via environment, never on a command line. The database is streamed into
-restic, no dump is written to disk.
+For `otobo` profiles the database name and user are read from `Kernel/Config.pm`, only MySQL/MariaDB
+is supported. Dump and import run as database **root** inside the database container (service `db` of
+the same Docker Compose project as the web container). The root password is taken from
+`MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD` of that container and never shows up on a command line.
+The database is streamed into restic, no dump is written to disk. The OTOBO home on the host is
+determined from the volume mounted at `/opt/otobo`.
+
+Before importing, the restore creates the database and its user if they are missing and sets the
+password of the user to the one in the restored `Kernel/Config.pm`. So a backup can also be restored
+into a freshly installed OTOBO.
 
 Each `otobo` backup creates a **backup run** of two snapshots (database and files) that belong
 together. If one part fails, the whole run is removed again. Only if single files can't be read, the
@@ -119,8 +124,33 @@ Existing files and tables are overwritten, files and tables that are not part of
 3. Start the daemon again: `docker compose start daemon`
 
 The files are restored into the **current** OTOBO home, also when the backup was made on another
-server or from another path. To restore on a new server, install OTOBO there, configure the same
-`storage` and `credentials` and set `storage.host` to the name of the old server.
+server or from another path. To restore on a new server:
+
+1. Install Docker, `restic`, `yq` and `backupctl`. Don't start OTOBO yet, the installer doesn't have
+   to be run at all.
+2. Configure the same `storage` (the bucket of the old server) and `credentials` and set
+   `storage.host` to the name of the old server.
+3. `backupctl restore otobo_docker_compose` for `docker-compose.yml` and `.env`, then start OTOBO
+   for the first time (`docker compose up -d`), so the database volume is created with the root
+   password from the restored `.env`.
+4. `backupctl restore otobo`, database and user are created automatically.
+
+The OTOBO version of the new installation should match the backup, upgrade afterwards.
+
+**Database root password:** `backupctl` doesn't take the root password from the backup, it reads it
+from `MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD` of the running database container on the target
+system. So the target system may use another root password than the backed up one. But MariaDB only
+uses this variable when its data volume is created for the first time, afterwards the real password
+is stored in the database. If both don't match, the restore fails with
+`Access denied for user 'root'`. This happens when:
+
+- the root password was changed in the database, but not in `.env`, or
+- step 3 restored the `.env` of the old server while the database volume of the new server already
+  existed, so the container now has the old password while the database still has the new one.
+
+To avoid the second case, restore `.env` before the database volume is created (start OTOBO for the
+first time only after step 3), or change the root password in `.env` back to the one the existing
+volume was created with and recreate the containers (`docker compose up -d`).
 
 To look into a backup without changing anything, write it into a directory:
 

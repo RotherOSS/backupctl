@@ -542,7 +542,6 @@ function backupctl::config::validate_profile {
 #######################################
 # Exports the environment variables restic needs to access the repository.
 # Globals:
-#   BACKUPCTL_HOST
 #   RESTIC_REPOSITORY, RESTIC_PASSWORD, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (exported)
 # Returns:
 #   1 if a setting can't be read
@@ -554,7 +553,7 @@ function backupctl::restic::env {
   endpoint="$(backupctl::config::get storage.endpoint)" || return 1
   bucket="$(backupctl::config::get storage.bucket)" || return 1
 
-  export RESTIC_REPOSITORY="s3:${endpoint%/}/${bucket}/${BACKUPCTL_HOST}"
+  export RESTIC_REPOSITORY="s3:${endpoint%/}/${bucket}"
   RESTIC_PASSWORD="$(backupctl::config::get credentials.encryption_secret)" || return 1
   AWS_ACCESS_KEY_ID="$(backupctl::config::get credentials.s3_username)" || return 1
   AWS_SECRET_ACCESS_KEY="$(backupctl::config::get credentials.s3_password)" || return 1
@@ -630,16 +629,17 @@ function backupctl::restic::backup_stdin {
   snapshot="$(backupctl::restic::summary_snapshot "${output}")"
   rm -f "${output}"
 
+  # Checked first: if restic fails, the dump fails as well, because nobody reads its output
+  if [[ "${status[1]}" -ne 0 ]]; then
+    echo "Saving the dump failed with exit code ${status[1]}" >&2
+    return 1
+  fi
+
   if [[ "${status[0]}" -ne 0 ]]; then
     echo "Dump failed with exit code ${status[0]}" >&2
     if [[ -n "${snapshot}" ]] && ! restic forget --quiet "${snapshot}" >/dev/null; then
       echo "Couldn't remove incomplete snapshot ${snapshot:0:8}, remove it manually" >&2
     fi
-    return 1
-  fi
-
-  if [[ "${status[1]}" -ne 0 ]]; then
-    echo "Saving the dump failed with exit code ${status[1]}" >&2
     return 1
   fi
 
@@ -796,9 +796,94 @@ function backupctl::otobo::runner {
   container="$(backupctl::config::get "profiles.${profile}.container")" || return 1
   backupctl::otobo::check_container "${container}" || return 1
 
-  # '-e MYSQL_PWD' without a value passes the variable from this process, so the password
-  # never shows up on a command line
-  printf '%s\n' docker exec -i -e MYSQL_PWD --user otobo --workdir /opt/otobo "${container}"
+  printf '%s\n' docker exec -i --user otobo --workdir /opt/otobo "${container}"
+}
+
+#######################################
+# Prints the name of the database container: the running service 'db' of the Docker Compose
+# project the web container belongs to.
+# Arguments:
+#   Profile name
+# Returns:
+#   1 if the database container can't be found
+#######################################
+function backupctl::otobo::db_container {
+  local -r profile="${1}"
+  local -a found=()
+  local container
+  local project
+
+  container="$(backupctl::config::get "profiles.${profile}.container")" || return 1
+
+  project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "${container}" 2>/dev/null)"
+  if [[ -z "${project}" || "${project}" == "<no value>" ]]; then
+    echo "Container '${container}' isn't part of a Docker Compose project" >&2
+    return 1
+  fi
+
+  mapfile -t found < <(docker ps --format '{{.Names}}' \
+    --filter "label=com.docker.compose.project=${project}" --filter "label=com.docker.compose.service=db")
+  if [[ "${#found[@]}" -ne 1 ]]; then
+    echo "Can't find the running database container (service 'db') of the project '${project}'" >&2
+    return 1
+  fi
+
+  echo "${found[0]}"
+}
+
+#######################################
+# Prints the command that runs a MySQL/MariaDB program as root inside the database container,
+# further arguments can be appended. The root password is taken from the environment of the
+# container, so it never shows up on a command line of this host.
+# Arguments:
+#   Database container
+#   'dump' (mariadb-dump/mysqldump) or 'client' (mariadb/mysql)
+# Outputs:
+#   Writes one argument per line to stdout
+#######################################
+function backupctl::otobo::db_root_command {
+  local -r container="${1}"
+  local new
+  local old
+
+  # Older images only provide the mysql* names, newer ones only the mariadb* names
+  case "${2}" in
+    dump)
+      new="mariadb-dump"
+      old="mysqldump"
+      ;;
+    client)
+      new="mariadb"
+      old="mysql"
+      ;;
+  esac
+
+  printf '%s\n' docker exec -i "${container}" sh -c \
+    "program=\"\$(command -v ${new} || command -v ${old})\" || exit 127; MYSQL_PWD=\"\${MARIADB_ROOT_PASSWORD:-\${MYSQL_ROOT_PASSWORD:-}}\" exec \"\${program}\" -uroot --default-character-set=utf8mb4 --max-allowed-packet=1G \"\$@\"" \
+    sh
+}
+
+#######################################
+# Prints SQL that creates the database and its user if they are missing and sets the password
+# of the user. On a fresh installation they don't exist or have another password than the
+# restored Kernel/Config.pm expects.
+# Arguments:
+#   Database name
+#   Database user
+#   Password
+#######################################
+function backupctl::otobo::db_prepare_sql {
+  local password="${3}"
+
+  # Escape backslashes and single quotes for a SQL string literal
+  password="${password//\\/\\\\}"
+  password="${password//\'/\'\'}"
+
+  echo "CREATE DATABASE IF NOT EXISTS \`${1}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+  echo "CREATE USER IF NOT EXISTS '${2}'@'%' IDENTIFIED BY '${password}';"
+  echo "ALTER USER '${2}'@'%' IDENTIFIED BY '${password}';"
+  echo "GRANT ALL PRIVILEGES ON \`${1}\`.* TO '${2}'@'%';"
+  echo "FLUSH PRIVILEGES;"
 }
 
 #######################################
@@ -827,6 +912,12 @@ function backupctl::otobo::db_settings {
 
   if [[ "${settings[4]}" == "{"* ]]; then
     echo "Encrypted database passwords in Kernel/Config.pm are not supported" >&2
+    return 1
+  fi
+
+  # Database and user are used as SQL identifiers when preparing a restore
+  if [[ ! "${settings[2]}" =~ ^[A-Za-z0-9_]+$ || ! "${settings[3]}" =~ ^[A-Za-z0-9_]+$ ]]; then
+    echo "Unsupported database or user name '${settings[2]}'/'${settings[3]}', only letters, digits and '_' are supported" >&2
     return 1
   fi
 
@@ -956,9 +1047,11 @@ function backupctl::backup::otobo {
   local -r profile="${1}"
   local -a runner=()
   local -a db=()
+  local -a dump=()
   local -a paths=()
   local run
   local home
+  local db_container
   local path
   local article_dir
   local article_failed=0
@@ -979,14 +1072,15 @@ function backupctl::backup::otobo {
     return 1
   fi
 
+  db_container="$(backupctl::otobo::db_container "${profile}")" || return 1
+  mapfile -t dump < <(backupctl::otobo::db_root_command "${db_container}" dump)
+
   run="run-$(date -u +%Y%m%dT%H%M%SZ)"
 
-  echo "Backing up database '${db[1]}' on '${db[0]}'"
-  database_snapshot="$(MYSQL_PWD="${db[3]}" backupctl::restic::backup_stdin "${profile}.sql" \
+  echo "Backing up database '${db[1]}' in container '${db_container}'"
+  database_snapshot="$(backupctl::restic::backup_stdin "${profile}.sql" \
     --tag "${profile}" --tag database --tag "${run}" -- \
-    "${runner[@]}" mysqldump --host="${db[0]}" --user="${db[2]}" \
-    --default-character-set=utf8mb4 --max-allowed-packet=1G \
-    --single-transaction --no-tablespaces "${db[1]}")" || return 1
+    "${dump[@]}" --single-transaction --no-tablespaces "${db[1]}")" || return 1
 
   for path in "${BACKUPCTL_OTOBO_PATHS[@]}"; do
     if [[ -e "${home}/${path}" ]]; then
@@ -1086,8 +1180,10 @@ function backupctl::restore::otobo {
   local -a run=()
   local -a runner=()
   local -a db=()
+  local -a client=()
   local -a status=()
   local home
+  local db_container
   local article_dir
   local output
   local what
@@ -1180,25 +1276,34 @@ function backupctl::restore::otobo {
   fi
 
   if [[ "${database}" -eq 1 ]]; then
-    # Read after restoring the files, so the credentials of the restored config are used
+    # Read after restoring the files, so database, user and password of the restored config are used
     mapfile -t db < <(backupctl::otobo::db_settings "${runner[@]}")
     if [[ "${#db[@]}" -ne 4 ]]; then
       return 1
     fi
 
-    echo "Importing database '${db[1]}' on '${db[0]}'"
-    restic dump "${run[2]}" "${run[4]}" \
-      | MYSQL_PWD="${db[3]}" "${runner[@]}" mysql --host="${db[0]}" --user="${db[2]}" \
-        --default-character-set=utf8mb4 --max-allowed-packet=1G "${db[1]}"
-    status=("${PIPESTATUS[@]}")
+    db_container="$(backupctl::otobo::db_container "${profile}")" || return 1
+    mapfile -t client < <(backupctl::otobo::db_root_command "${db_container}" client)
 
-    if [[ "${status[0]}" -ne 0 ]]; then
-      echo "Reading the dump from snapshot ${run[2]:0:8} failed, the database may be partially restored" >&2
+    # The SQL contains the password, so it goes through stdin and not on a command line
+    echo "Preparing database '${db[1]}' and user '${db[2]}' in container '${db_container}'"
+    if ! backupctl::otobo::db_prepare_sql "${db[1]}" "${db[2]}" "${db[3]}" | "${client[@]}"; then
+      echo "Preparing the database failed, see the error of mysql above" >&2
       return 1
     fi
 
+    echo "Importing database '${db[1]}'"
+    restic dump "${run[2]}" "${run[4]}" | "${client[@]}" "${db[1]}"
+    status=("${PIPESTATUS[@]}")
+
+    # Checked first: if the import fails, 'restic dump' fails as well, because nobody reads its output
     if [[ "${status[1]}" -ne 0 ]]; then
-      echo "Importing the dump failed with exit code ${status[1]}" >&2
+      echo "Importing the dump failed with exit code ${status[1]}, see the error of mysql above" >&2
+      return 1
+    fi
+
+    if [[ "${status[0]}" -ne 0 ]]; then
+      echo "Reading the dump from snapshot ${run[2]:0:8} failed, the database may be partially restored" >&2
       return 1
     fi
   fi
