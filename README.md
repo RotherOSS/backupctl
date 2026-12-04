@@ -39,6 +39,7 @@ The configuration is read from `/etc/backupctl/backupctl.yml`, another file can 
 | `storage.bucket` | S3 bucket, one per server. The repository is stored directly in it |
 | `storage.host` | Optional, defaults to `hostname -f`. Stored with each snapshot, only snapshots of this host are used. Set it after renaming a server or when restoring on a new server |
 | `retention.keep_*` | Versions kept by `forget`: `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`. Applies to all profiles |
+| `monitoring.metrics_dir` | Optional, textfile collector directory of node_exporter, see [Monitoring](#monitoring) |
 | `credentials.encryption_secret` | Password of the restic repository. **Without it no backup can be restored, store it safely outside the server** |
 | `credentials.s3_username`, `s3_password` | S3 access key and secret |
 
@@ -90,7 +91,7 @@ Run `backupctl <command> --help` for all options. All commands exit with 1 if so
 
 ## Scheduled backups
 
-The systemd timer runs `backup --all` and then `forget --all` every night between 02:00 and 03:00.
+The systemd timer runs `backup --all --metrics` and then `forget --all` every night between 02:00 and 03:00.
 Old versions are only removed if all backups succeeded.
 
 ```bash
@@ -98,6 +99,44 @@ systemctl list-timers backupctl.timer      # next run
 journalctl -u backupctl.service            # output of the last runs
 systemctl start backupctl.service          # run now
 ```
+
+## Monitoring
+
+The systemd service runs `backup --all --metrics`. After each profile the result is written to
+`backupctl.prom` in the directory `monitoring.metrics_dir` of the configuration, for the
+[textfile collector](https://github.com/prometheus/node_exporter#textfile-collector) of node_exporter:
+
+```yaml
+monitoring:
+  metrics_dir: /var/lib/node_exporter   # same as --collector.textfile.directory
+```
+
+Without `monitoring.metrics_dir` no metrics are written and the backup shows a notice. Manual runs
+without `--metrics` don't write anything. If the directory doesn't exist, a warning is shown and the
+backup runs anyway.
+
+| Metric (label `profile`) | Description |
+|---|---|
+| `backupctl_backup_success` | 1 if the last backup succeeded, 0 otherwise |
+| `backupctl_backup_last_success_timestamp_seconds` | End of the last successful backup, 0 if there was none |
+| `backupctl_backup_last_run_timestamp_seconds` | End of the last backup |
+| `backupctl_backup_duration_seconds` | Duration of the last backup |
+
+If the backup fails before the first profile (invalid configuration, repository not reachable,
+another backupctl process running), all profiles are recorded as failed. Profiles removed from the
+configuration disappear from the file with the next run.
+
+Example alert rules:
+
+```yaml
+- alert: BackupctlProfileFailed
+  expr: backupctl_backup_success == 0
+- alert: BackupctlProfileTooOld
+  expr: time() - backupctl_backup_last_success_timestamp_seconds > 26 * 3600
+```
+
+The age alert also fires if the timer stops running. When `backupctl` is removed from a server on
+purpose, remove `backupctl.prom` from the metrics directory as well.
 
 ## Restore
 

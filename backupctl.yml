@@ -19,6 +19,11 @@ retention:
   keep_weekly: 4
   keep_monthly: 6
 
+# Optional: textfile collector directory of node_exporter. 'backup --metrics' (used by the
+# systemd service) writes backupctl.prom into it. Without it, no metrics are written.
+monitoring:
+  metrics_dir: /var/lib/node_exporter
+
 # Profile names may contain letters, digits, '_' and '-'. 'files', 'database' and 'run-…' are reserved.
 profiles:
   otobo:

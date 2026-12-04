@@ -58,7 +58,7 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 | Host | Standard `hostname -f` (FQDN), überschreibbar mit `storage.host`. Wird in `BACKUPCTL_HOST` gespeichert. Nicht mehr Teil des Repo-Pfads, nur noch Snapshot-Host (`--host`) |
 | S3-Region | Keine, wird nicht gebraucht |
 | Profilnamen | Nur `[A-Za-z0-9_-]`, weil sie als restic-Tag und in Config-Pfaden mit Punkt verwendet werden |
-| Config-Prüfung | Unbekannte Keys in Profilen und in `retention` sind Fehler (Tippfehler fallen sofort auf). Globale Fehler brechen ab, ein ungültiges Profil wird nur übersprungen |
+| Config-Prüfung | Unbekannte Keys in Profilen, in `retention` und in `monitoring` sind Fehler (Tippfehler fallen sofort auf). Globale Fehler brechen ab, ein ungültiges Profil wird nur übersprungen |
 | Verschlüsselung | restic-Repo-Passwort = `credentials.encryption_secret` |
 | S3-Login | `credentials.s3_username`/`s3_password` → `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` |
 | Config | Standard `/etc/backupctl/backupctl.yml` (root:root, 600), globale Option `--config PATH` |
@@ -68,7 +68,8 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 | Retention | **Nur eine globale** Policy (`retention`), gilt für alle Profile. `forget --keep N` ersetzt sie durch `--keep-last N` |
 | Dir-Restore | Ohne `--target` an den Originalpfad **darüber schreiben** (zusätzliche Dateien bleiben). Vorher Bestätigung, `-y` überspringt sie |
 | Bestätigung | `backupctl::util::confirm`: ohne Terminal und ohne `-y` immer Abbruch |
-| Zeitplan | systemd-Timer im Repo: `backup --all`, danach `forget --all` |
+| Zeitplan | systemd-Timer im Repo: `backup --all --metrics`, danach `forget --all` |
+| Monitoring | **Nur pro Profil, nur bei `backup --metrics`** (steht nur in der systemd-Unit, interaktive Läufe schreiben nichts). Datei `backupctl.prom` im Verzeichnis `monitoring.metrics_dir` (optional, kein Standard; fehlt es, schreibt `--metrics` nichts und gibt einen Hinweis aus, Entscheidung des Users). `metrics::load` liest den Key selbst, weil es auch im EXIT-Trap vor `config::load` läuft (`BACKUPCTL_METRICS_DIR`). Metriken: `backupctl_backup_success`, `_last_success_timestamp_seconds` (0 = nie), `_last_run_timestamp_seconds`, `_duration_seconds`, Label `profile`. Die Datei ist zugleich der Zustand: alte Werte einlesen, nur Profile aus der Config schreiben (gelöschte verschwinden beim nächsten Lauf). Nach **jedem** Profil atomar schreiben (Temp-Datei ohne `.prom`, `mv`). Scheitert die Vorbereitung (Preflight, Lock, Config, `restic::env`, `init_repo`), setzt ein EXIT-Trap **alle** Config-Profile auf `success=0` (Entscheidung des Users). Schreibfehler/fehlendes Verzeichnis: nur Warnung, Backup unberührt. Lauf-/Kommando-Ebene überwacht der systemd-Collector von node_exporter (`node_systemd_unit_state`) |
 
 ### Profiltyp `otobo` (Phase 7)
 
@@ -100,6 +101,9 @@ retention:                        # gilt für alle Profile, Werte optional
   keep_weekly: 4
   keep_monthly: 6
 
+monitoring:                       # optional, ohne metrics_dir schreibt --metrics nichts
+  metrics_dir: /var/lib/node_exporter
+
 profiles:
   portal:
     type: otobo                   # Pflicht: otobo | dir
@@ -125,7 +129,7 @@ Alle Kommandos brauchen root (`EUID` prüfen) und laden vorher die Config.
 |---|---|
 | `profiles` | Profile mit Typ und Ziel (Pfad bzw. Container) |
 | `snapshots PROFILE` | `dir`: Snapshots wie bisher. `otobo`: ein Eintrag pro Lauf (Zeit, Lauf, ID Dateien, ID DB) |
-| `backup PROFILE... \| --all` | Repo ggf. initialisieren, je Profil sichern, Fehler sammeln |
+| `backup PROFILE... \| --all [--metrics]` | Repo ggf. initialisieren, je Profil sichern, Fehler sammeln. `--metrics` schreibt das Ergebnis je Profil für node_exporter |
 | `forget PROFILE... \| --all [--keep N] [--dry-run]` | Retention anwenden (bei `otobo` pro Lauf), danach einmal `prune` |
 | `restore PROFILE [SNAPSHOT] [--target DIR] [--files-only] [--database-only] [-y]` | `SNAPSHOT`: ID eines der beiden Teile, Lauf-Tag oder `latest` (Standard) |
 | `prune [-y]` | Alle Snapshots dieses Hosts löschen, nach Bestätigung |
@@ -240,12 +244,26 @@ echte DB-Clients, echtes S3.
 - [x] README (Englisch, für Admins): Installation, Config, Profile, Kommandos, Timer, Restore-Anleitung
 - [x] Beispiel-Config an das finale Schema angepasst
 
+### Phase 9: Monitoring über node_exporter ✅ (lokal getestet, echter Host steht aus)
+- [x] `backup --metrics`, in `systemd/backupctl.service` gesetzt
+- [x] `backupctl::metrics::load`/`set`/`print`/`write`/`abort` (Zustand aus der eigenen `.prom`-Datei, nur Config-Profile)
+- [x] EXIT-Trap während der Vorbereitung: alle Profile `success=0`, danach `trap - EXIT`
+- [x] README: Abschnitt Monitoring mit Beispiel-Alarmregeln
+- [x] Verzeichnis über `monitoring.metrics_dir` statt fest `/var/lib/node_exporter`, ohne den Key
+      keine Metriken (Hinweis auf stderr). `--metrics` bleibt nötig. `config::load` prüft `monitoring`
+      (Map, nur `metrics_dir`, absoluter Pfad)
+
+Getestet in `ubuntu:24.04` mit lokalem Repo: Teilfehler, Erholung, einzelnes Profil (andere bleiben unverändert),
+ohne `--metrics` (Datei unberührt), Repo nicht erreichbar und Lock belegt (alle `success=0`, `last_success` bleibt),
+gelöschtes Profil verschwindet, kaputte YAML (Datei unberührt, Hinweis), fehlendes Verzeichnis (Backup läuft, Hinweis).
+Datei von echtem `prometheus-node-exporter` ohne Fehler gelesen. **Nicht getestet:** Alarmregeln in Prometheus.
+
 ## Bekannte Probleme im aktuellen Code
 
 - Jeder `yq`-Aufruf kostet ~0,1 s (Python), `load` dauert ~1 s, `validate_profile` ~0,6 s.
   Unkritisch, aber keine `yq`-Aufrufe in engen Schleifen einbauen.
 - Bei Fehlern in den Argumenten wird die komplette Usage ausgegeben. Bei `restore` ist die recht lang.
-- Das Skript hat ~1.800 Zeilen. Falls es weiter wächst: Hilfetexte in eigene
+- Das Skript hat ~2.050 Zeilen. Falls es weiter wächst: Hilfetexte in eigene
   Dateien auslagern (dann Installation mehrerer Dateien nötig).
 - restic wählt beim `dir`-Backup ggf. einen Datei-Snapshot eines `otobo`-Profils als Parent (gleicher
   Host, überlappende Pfade). Nur Performance, kein Datenproblem.

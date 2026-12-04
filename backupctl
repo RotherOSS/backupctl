@@ -8,6 +8,16 @@ BACKUPCTL_LOCK="/run/lock/backupctl.lock"
 # Set by backupctl::config::load
 BACKUPCTL_HOST=""
 
+# Textfile collector directory of node_exporter ('monitoring.metrics_dir'), set by
+# backupctl::metrics::load. 'backup --metrics' writes backupctl.prom into it
+BACKUPCTL_METRICS_DIR=""
+# Profiles in the metrics file and their values, set by backupctl::metrics::load
+BACKUPCTL_METRICS_PROFILES=()
+declare -A BACKUPCTL_METRICS_LAST_RUN=()
+declare -A BACKUPCTL_METRICS_LAST_SUCCESS=()
+declare -A BACKUPCTL_METRICS_SUCCESS=()
+declare -A BACKUPCTL_METRICS_DURATION=()
+
 readonly BACKUPCTL_RETENTION_KEYS=(keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly)
 
 # Files and directories of an OTOBO home that are backed up, relative to the home
@@ -95,6 +105,10 @@ function backupctl::usage::backup {
   echo
   echo "Options:"
   echo "  --all        Back up all configured backup targets"
+  echo "  --metrics    Write the result of each profile for the node_exporter textfile"
+  echo "               collector to backupctl.prom in 'monitoring.metrics_dir' of the"
+  echo "               configuration. Nothing is written if the setting is missing."
+  echo "               Used by the systemd service, not meant for manual runs"
   echo "  -h, --help   Show this help"
 }
 
@@ -390,6 +404,20 @@ function backupctl::config::retention_errors {
       end" "${BACKUPCTL_CONFIG}"
 }
 
+# Prints one error message per invalid entry of the optional 'monitoring' settings.
+function backupctl::config::monitoring_errors {
+  yq -r "
+    .monitoring // {}
+    | if type != \"object\" then \"'monitoring' must be a map\"
+      else to_entries[]
+        | if .key != \"metrics_dir\" then \"Unknown setting 'monitoring.\(.key)'\"
+          elif .value == null then empty
+          elif (.value | type) != \"string\" or (.value | startswith(\"/\") | not)
+            then \"'monitoring.metrics_dir' must be an absolute path\"
+          else empty end
+      end" "${BACKUPCTL_CONFIG}"
+}
+
 # Prints the restic options of the global retention policy (e.g. '--keep-daily' '7'), one per line.
 function backupctl::config::retention_options {
   yq -r '.retention // {} | to_entries[] | "--\(.key | gsub("_"; "-"))", (.value | tostring)' "${BACKUPCTL_CONFIG}"
@@ -427,6 +455,7 @@ function backupctl::config::load {
   fi
 
   mapfile -t -O "${#errors[@]}" errors < <(backupctl::config::retention_errors)
+  mapfile -t -O "${#errors[@]}" errors < <(backupctl::config::monitoring_errors)
 
   # The host name is part of the repository path, so it must never change silently
   if ! BACKUPCTL_HOST="$(backupctl::config::get storage.host "$(hostname -f 2>/dev/null)")" \
@@ -1126,6 +1155,152 @@ function backupctl::backup::otobo {
 }
 
 #######################################
+# Prepares writing metrics: reads the profiles of the configuration and the values of earlier runs
+# from the metrics file. Only profiles of the configuration are kept, so profiles removed from the
+# configuration disappear from the file with the next write. Also runs in the EXIT trap, when the
+# configuration may not have been validated yet.
+# Globals:
+#   BACKUPCTL_CONFIG
+#   BACKUPCTL_METRICS_DIR, BACKUPCTL_METRICS_PROFILES, BACKUPCTL_METRICS_* (set)
+# Outputs:
+#   Writes errors to stderr
+# Returns:
+#   1 if no metrics can be written
+#######################################
+function backupctl::metrics::load {
+  local -r pattern='^backupctl_backup_([a-z_]+)\{profile="([A-Za-z0-9_-]+)"\} ([0-9]+)$'
+  local -a profiles=()
+  local file
+  local profile
+  local line
+
+  if ! BACKUPCTL_METRICS_DIR="$(backupctl::config::get monitoring.metrics_dir "" 2>/dev/null)"; then
+    echo "Can't read 'monitoring.metrics_dir' from ${BACKUPCTL_CONFIG}, no metrics are written" >&2
+    return 1
+  fi
+
+  if [[ -z "${BACKUPCTL_METRICS_DIR}" ]]; then
+    echo "'monitoring.metrics_dir' is not set in ${BACKUPCTL_CONFIG}, no metrics are written" >&2
+    return 1
+  fi
+
+  if [[ "${BACKUPCTL_METRICS_DIR}" != /* ]]; then
+    echo "'monitoring.metrics_dir' must be an absolute path, no metrics are written" >&2
+    return 1
+  fi
+
+  file="${BACKUPCTL_METRICS_DIR}/backupctl.prom"
+
+  if [[ ! -d "${BACKUPCTL_METRICS_DIR}" ]]; then
+    echo "Metrics directory ${BACKUPCTL_METRICS_DIR} doesn't exist, no metrics are written" >&2
+    return 1
+  fi
+
+  # Other names are invalid profiles anyway and would need escaping as label value
+  mapfile -t profiles < <(backupctl::config::profiles 2>/dev/null)
+  BACKUPCTL_METRICS_PROFILES=()
+  for profile in "${profiles[@]}"; do
+    if [[ "${profile}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+      BACKUPCTL_METRICS_PROFILES+=("${profile}")
+    fi
+  done
+
+  if [[ "${#BACKUPCTL_METRICS_PROFILES[@]}" -eq 0 ]]; then
+    echo "Can't read the profiles from ${BACKUPCTL_CONFIG}, no metrics are written" >&2
+    return 1
+  fi
+
+  if [[ ! -r "${file}" ]]; then
+    return 0
+  fi
+
+  while IFS= read -r line; do
+    if [[ "${line}" =~ ${pattern} ]]; then
+      case "${BASH_REMATCH[1]}" in
+        last_run_timestamp_seconds) BACKUPCTL_METRICS_LAST_RUN["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
+        last_success_timestamp_seconds) BACKUPCTL_METRICS_LAST_SUCCESS["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
+        success) BACKUPCTL_METRICS_SUCCESS["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
+        duration_seconds) BACKUPCTL_METRICS_DURATION["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
+      esac
+    fi
+  done < "${file}"
+}
+
+#######################################
+# Stores the result of a profile, backupctl::metrics::write writes it to the file.
+# Arguments:
+#   Profile name
+#   1 if the backup succeeded, 0 otherwise
+#   Start of the backup (seconds since the epoch)
+#######################################
+function backupctl::metrics::set {
+  local -r profile="${1}"
+  local -r success="${2}"
+  local -r start="${3}"
+  local -r now="${EPOCHSECONDS}"
+
+  BACKUPCTL_METRICS_LAST_RUN["${profile}"]="${now}"
+  BACKUPCTL_METRICS_SUCCESS["${profile}"]="${success}"
+  BACKUPCTL_METRICS_DURATION["${profile}"]="$(( now - start ))"
+  if [[ "${success}" -eq 1 ]]; then
+    BACKUPCTL_METRICS_LAST_SUCCESS["${profile}"]="${now}"
+  fi
+}
+
+# Prints a metric in the Prometheus text format for all profiles of the configuration that were
+# backed up at least once. Arguments: name suffix, help text, name of the array with the values.
+function backupctl::metrics::print {
+  local -r name="backupctl_backup_${1}"
+  local -r help="${2}"
+  local -n values="${3}"
+  local profile
+
+  echo "# HELP ${name} ${help}"
+  echo "# TYPE ${name} gauge"
+  for profile in "${BACKUPCTL_METRICS_PROFILES[@]}"; do
+    # A profile that never succeeded gets 0, so an alert on the age of the last success fires
+    if [[ -v "BACKUPCTL_METRICS_LAST_RUN[${profile}]" ]]; then
+      echo "${name}{profile=\"${profile}\"} ${values[${profile}]:-0}"
+    fi
+  done
+}
+
+# Writes the metrics file. The temporary file doesn't end with .prom, so node_exporter ignores it
+# and never reads a partially written file. Failing to write never fails the backup.
+function backupctl::metrics::write {
+  local -r file="${BACKUPCTL_METRICS_DIR}/backupctl.prom"
+  local -r tmp="${BACKUPCTL_METRICS_DIR}/.backupctl.prom.tmp"
+
+  if ! {
+    backupctl::metrics::print last_run_timestamp_seconds \
+      "End of the last backup of the profile in seconds since the epoch." BACKUPCTL_METRICS_LAST_RUN
+    backupctl::metrics::print last_success_timestamp_seconds \
+      "End of the last successful backup of the profile in seconds since the epoch, 0 if none." \
+      BACKUPCTL_METRICS_LAST_SUCCESS
+    backupctl::metrics::print success \
+      "1 if the last backup of the profile succeeded, 0 otherwise." BACKUPCTL_METRICS_SUCCESS
+    backupctl::metrics::print duration_seconds \
+      "Duration of the last backup of the profile in seconds." BACKUPCTL_METRICS_DURATION
+  } 2>/dev/null > "${tmp}" || ! chmod 644 "${tmp}" || ! mv -f "${tmp}" "${file}"; then
+    echo "Can't write metrics to ${file}" >&2
+    rm -f "${tmp}" 2>/dev/null
+  fi
+}
+
+# EXIT trap while the backup prepares (configuration, lock, repository): if it aborts before the
+# first profile, all profiles of the configuration are recorded as failed.
+function backupctl::metrics::abort {
+  local profile
+
+  backupctl::metrics::load || return 0
+
+  for profile in "${BACKUPCTL_METRICS_PROFILES[@]}"; do
+    backupctl::metrics::set "${profile}" 0 "${EPOCHSECONDS}"
+  done
+  backupctl::metrics::write
+}
+
+#######################################
 # Restores the directories of a snapshot, either to their original location or into a target directory.
 # Arguments:
 #   Snapshot ID
@@ -1493,10 +1668,13 @@ function backupctl::cmd::snapshots {
 
 function backupctl::cmd::backup {
   local all=0
+  local metrics=0
   local -a profiles=()
   local -a failed=()
   local profile
   local type
+  local start
+  local status
 
   # Parse all parameters
   while [[ "$#" -gt 0 ]]; do
@@ -1507,6 +1685,10 @@ function backupctl::cmd::backup {
         ;;
       --all)
         all=1
+        shift
+        ;;
+      --metrics)
+        metrics=1
         shift
         ;;
       -*)
@@ -1532,6 +1714,11 @@ function backupctl::cmd::backup {
     exit 1
   fi
 
+  # If the preparation fails, all profiles are recorded as failed
+  if [[ "${metrics}" -eq 1 ]]; then
+    trap 'backupctl::metrics::abort' EXIT
+  fi
+
   backupctl::util::preflight
   backupctl::util::lock
   backupctl::config::load || exit 1
@@ -1543,28 +1730,40 @@ function backupctl::cmd::backup {
     mapfile -t profiles < <(backupctl::config::profiles)
   fi
 
+  if [[ "${metrics}" -eq 1 ]]; then
+    trap - EXIT
+    backupctl::metrics::load || metrics=0
+  fi
+
   # Loop through all backup targets, a failing profile doesn't stop the others
   for profile in "${profiles[@]}"; do
     echo "==> Backing up profile '${profile}'"
+    start="${EPOCHSECONDS}"
 
     if ! backupctl::config::validate_profile "${profile}"; then
-      failed+=("${profile}")
-      continue
+      status=1
+    else
+      type="$(backupctl::config::get "profiles.${profile}.type")"
+
+      case "${type}" in
+        dir)
+          backupctl::backup::dir "${profile}"
+          ;;
+        otobo)
+          backupctl::backup::otobo "${profile}"
+          ;;
+      esac
+      status=$?
     fi
 
-    type="$(backupctl::config::get "profiles.${profile}.type")"
-
-    case "${type}" in
-      dir)
-        backupctl::backup::dir "${profile}"
-        ;;
-      otobo)
-        backupctl::backup::otobo "${profile}"
-        ;;
-    esac
-
-    if [[ "$?" -ne 0 ]]; then
+    if [[ "${status}" -ne 0 ]]; then
       failed+=("${profile}")
+    fi
+
+    # Written after each profile, so finished profiles are recorded even if a later one hangs
+    if [[ "${metrics}" -eq 1 ]]; then
+      backupctl::metrics::set "${profile}" "$(( status == 0 ))" "${start}"
+      backupctl::metrics::write
     fi
   done
 

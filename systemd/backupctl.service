@@ -8,7 +8,7 @@ After=network-online.target docker.service
 Type=oneshot
 # Old versions are only removed if all backups succeeded, so failing backups never
 # lead to fewer restorable versions
-ExecStart=/usr/local/sbin/backupctl backup --all
+ExecStart=/usr/local/sbin/backupctl backup --all --metrics
 ExecStart=/usr/local/sbin/backupctl forget --all
 # System services have no HOME, restic needs a cache directory to work efficiently
 CacheDirectory=backupctl
