@@ -37,14 +37,14 @@ The configuration is read from `/etc/backupctl/backupctl.yml`, another file can 
 |---|---|
 | `storage.endpoint` | S3 endpoint, without scheme `https` is used |
 | `storage.bucket` | S3 bucket, one per server. The repository is stored directly in it |
-| `storage.host` | Optional, defaults to `hostname -f`. Stored with each snapshot, only snapshots of this host are used. Set it after renaming a server or when restoring on a new server |
 | `retention.keep_*` | Versions kept by `forget`: `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`. Applies to all profiles |
 | `monitoring.metrics_dir` | Optional, textfile collector directory of node_exporter, see [Monitoring](#monitoring) |
 | `credentials.encryption_secret` | Password of the restic repository. **Without it no backup can be restored, store it safely outside the server** |
 | `credentials.s3_username`, `s3_password` | S3 access key and secret |
 
-Each server gets its own bucket, the repository is `s3:<endpoint>/<bucket>`. Never let two servers
-back up into the same bucket with the same `storage.host`.
+Each server gets its own bucket, the repository is `s3:<endpoint>/<bucket>`. All snapshots in the
+bucket belong to this server, the host name is not used. **Never let two servers back up into the
+same bucket**, `forget` and `prune` would treat their snapshots as one.
 
 ### Profiles
 
@@ -167,8 +167,8 @@ server or from another path. To restore on a new server:
 
 1. Install Docker, `restic`, `yq` and `backupctl`. Don't start OTOBO yet, the installer doesn't have
    to be run at all.
-2. Configure the same `storage` (the bucket of the old server) and `credentials` and set
-   `storage.host` to the name of the old server.
+2. Configure the same `storage` (the bucket of the old server) and `credentials`. If the old
+   server keeps running, stop its backups first, only one server may back up into a bucket.
 3. `backupctl restore otobo_docker_compose` for `docker-compose.yml` and `.env`, then start OTOBO
    for the first time (`docker compose up -d`), so the database volume is created with the root
    password from the restored `.env`.

@@ -5,11 +5,8 @@ storage:
   # S3 endpoint without scheme (https is used), e.g. s3.eu-central-1.amazonaws.com
   endpoint: s3.example.com
   # Each server needs its own bucket, the restic repository is stored directly in it.
+  # All snapshots in the bucket belong to this server, never share a bucket between servers.
   bucket: otobo-example-com
-  # 'host' is optional and defaults to the FQDN ('hostname -f'). restic stores it with each
-  # snapshot and backupctl only uses snapshots of this host. Set it to keep access to existing
-  # backups after the server was renamed or when restoring on a new server.
-  # host: otobo.example.com
 
 # Versions to keep when running 'backupctl forget', applies to all profiles.
 # Allowed: keep_last, keep_hourly, keep_daily, keep_weekly, keep_monthly, keep_yearly.

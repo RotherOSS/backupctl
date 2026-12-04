@@ -28,7 +28,8 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 - restic 0.16:
   - kein `--stdin-from-command` (erst ab 0.17), Dumps werden per Pipe übergeben, daher `set -o pipefail`
   - gestreamte Daten (`--stdin`) und Dateien können **nicht** in einem Snapshot landen
-  - `--host`/`--tag` werden bei expliziten Snapshot-IDs **ignoriert**
+  - `--tag` (und `--host`) werden bei expliziten Snapshot-IDs **ignoriert**
+  - `--group-by ''` bildet eine einzige Gruppe (weder Host noch Pfade noch Tags)
   - ein fehlgeschlagener Dump in der Pipe erzeugt trotzdem einen Snapshot
   - `restore` kann keine überzähligen Dateien löschen (kein `--delete`)
   - Repos ab 0.14 sind komprimiert (zstd)
@@ -54,8 +55,8 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 | Thema | Entscheidung |
 |---|---|
 | Profiltypen | **`otobo` und `dir`**. Die Typen `postgres`/`mariadb` entfallen (Phase 7) |
-| Repo-Layout | **Ein Bucket pro Host**, das restic-Repo liegt direkt im Bucket: `s3:<endpoint>/<bucket>` (früher Unterordner `<bucket>/<host>`, auf Wunsch des Users geändert). Snapshots mit `--host <host> --tag <profil>` |
-| Host | Standard `hostname -f` (FQDN), überschreibbar mit `storage.host`. Wird in `BACKUPCTL_HOST` gespeichert. Nicht mehr Teil des Repo-Pfads, nur noch Snapshot-Host (`--host`) |
+| Repo-Layout | **Ein Bucket pro Host**, das restic-Repo liegt direkt im Bucket: `s3:<endpoint>/<bucket>` (früher Unterordner `<bucket>/<host>`, auf Wunsch des Users geändert). Snapshots nur mit `--tag <profil>` |
+| Host | **Keine Host-Logik** (Entscheidung des Users): Der Bucket gehört immer genau einem Server, daher kein `--host`, kein `storage.host`, kein `BACKUPCTL_HOST`. restic speichert trotzdem den System-Hostnamen im Snapshot, backupctl wertet ihn nie aus. `forget` gruppiert mit `--group-by ''`, damit ein geänderter Hostname die Versionen nicht aufteilt. Zwei Server dürfen nie in denselben Bucket sichern |
 | S3-Region | Keine, wird nicht gebraucht |
 | Profilnamen | Nur `[A-Za-z0-9_-]`, weil sie als restic-Tag und in Config-Pfaden mit Punkt verwendet werden |
 | Config-Prüfung | Unbekannte Keys in Profilen, in `retention` und in `monitoring` sind Fehler (Tippfehler fallen sofort auf). Globale Fehler brechen ab, ein ungültiges Profil wird nur übersprungen |
@@ -78,7 +79,7 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 | Umfang | `Kernel/Config.pm`, `Kernel/Config/Files/`, `Custom/`, `var/` und die Datenbank. Code und Pakete kommen aus Image bzw. Installation, Pakete stehen außerdem in der DB (`Admin::Package::ReinstallAll`) |
 | Docker | Nur Docker. Einziges Feld neben `type` ist `container` (Pflicht, der Web-Container, z. B. `otobo-web-1`) |
 | Dateien bei Docker | Host-Pfad von `/opt/otobo` dynamisch über `docker inspect` (Mount mit Destination `/opt/otobo`). restic sichert die Dateien **direkt auf dem Host** (schnell inkrementell, kein Streamen von 56 GB pro Nacht) |
-| DB-Typ und Login | **Dynamisch aus `Kernel::Config`** (`DatabaseDSN`, `DatabaseHost`, `Database`, `DatabaseUser`, `DatabasePw`). **Dump und Import laufen als DB-root im DB-Container** (Entscheidung des Users, Variante B). Der DB-Container wird über die Compose-Labels gefunden (Service `db` im selben Projekt wie der Web-Container), das Root-Passwort kommt aus seiner Umgebung (`MARIADB_ROOT_PASSWORD`, sonst `MYSQL_ROOT_PASSWORD`). Aus `Config.pm` werden nur DB-Name, User und Passwort gebraucht. **Nur MySQL/MariaDB mit unverschlüsseltem Passwort** |
+| DB-Typ und Login | **Dynamisch aus `Kernel::Config`** (`DatabaseDSN`, `Database`, `DatabaseUser`, `DatabasePw`). **Dump und Import laufen als DB-root im DB-Container** (Entscheidung des Users, Variante B). Der DB-Container wird über die Compose-Labels gefunden (Service `db` im selben Projekt wie der Web-Container), das Root-Passwort kommt aus seiner Umgebung (`MARIADB_ROOT_PASSWORD`, sonst `MYSQL_ROOT_PASSWORD`). Aus `Config.pm` werden nur DB-Name, User und Passwort gebraucht. **Nur MySQL/MariaDB mit unverschlüsseltem Passwort** |
 | Snapshots | **Zwei Snapshots pro Lauf**, DB weiterhin gestreamt (kein Dump auf der Platte). Tags: `<profil>`, `files` bzw. `database`, `run-<UTC-Zeitstempel>`. Das Lauf-Tag verknüpft beide Teile |
 | Teilfehler | Schlägt ein Teil fehl, werden **beide** Snapshots des Laufs entfernt, das Profil gilt als fehlgeschlagen. Im Repo gibt es nur vollständige Läufe. **Ausnahme:** restic-Exit-Code 3 beim Datei-Teil (einzelne Dateien nicht lesbar) → Lauf bleibt erhalten, Profil zählt trotzdem als fehlgeschlagen (Meldung, `exit 1`). Eine dauerhaft unlesbare Datei soll nicht jedes Backup verhindern |
 | Retention | Auf Lauf-Ebene: Entscheidung anhand der DB-Snapshots (`forget --dry-run --json`), danach alle Snapshots der verworfenen Läufe entfernen. So bleiben Dateien und DB immer paarweise erhalten |
@@ -94,7 +95,6 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 storage:
   endpoint: s3.example.com        # ohne Schema → https, http://… für lokale Tests möglich
   bucket: otobo-example-com      # ein Bucket pro Host, Repo liegt direkt darin
-  host: otobo.example.com         # optional, Standard: hostname -f
 
 retention:                        # gilt für alle Profile, Werte optional
   keep_daily: 7
@@ -132,7 +132,7 @@ Alle Kommandos brauchen root (`EUID` prüfen) und laden vorher die Config.
 | `backup PROFILE... \| --all [--metrics]` | Repo ggf. initialisieren, je Profil sichern, Fehler sammeln. `--metrics` schreibt das Ergebnis je Profil für node_exporter |
 | `forget PROFILE... \| --all [--keep N] [--dry-run]` | Retention anwenden (bei `otobo` pro Lauf), danach einmal `prune` |
 | `restore PROFILE [SNAPSHOT] [--target DIR] [--files-only] [--database-only] [-y]` | `SNAPSHOT`: ID eines der beiden Teile, Lauf-Tag oder `latest` (Standard) |
-| `prune [-y]` | Alle Snapshots dieses Hosts löschen, nach Bestätigung |
+| `prune [-y]` | Alle Snapshots im Repo (Bucket) löschen, nach Bestätigung |
 
 ## OTOBO-Umgebung ermitteln (Phase 7)
 
@@ -140,7 +140,7 @@ OTOBO-Befehle (Perl, Console) laufen über den „Runner“ `docker exec -i --us
 DB-Befehle laufen als root über `backupctl::otobo::db_root_command` im DB-Container.
 Das OTOBO-Home auf dem Host (für restic) liefert `docker inspect` (Mount mit Destination `/opt/otobo` → `Source`).
 
-**Bewusst einfach gehalten:** Perl liest im Web-Container nur `DatabaseDSN`, `DatabaseHost`,
+**Bewusst einfach gehalten:** Perl liest im Web-Container nur `DatabaseDSN`,
 `Database`, `DatabaseUser` und `DatabasePw` aus `Kernel::Config` (`BACKUPCTL_OTOBO_DB_SETTINGS`).
 Prüfen macht Bash (`backupctl::otobo::db_settings`: nur `DBI:mysql`/`DBI:MariaDB`, kein `{…}`-Passwort,
 DB- und User-Name nur `[A-Za-z0-9_]`, weil sie im SQL als Bezeichner landen).
@@ -169,7 +169,7 @@ Container nie. Das Passwort des OTOBO-Users geht nur über stdin (SQL von `db_pr
 
 ### Phase 1: Config-Schicht ✅
 - [x] `backupctl::config::load`: gültiges YAML, `storage`/`credentials` vollständig, mindestens ein
-      Profil, globale `retention` gültig, setzt `BACKUPCTL_HOST`. Sammelt alle Fehler, dann `return 1`
+      Profil, globale `retention` gültig. Sammelt alle Fehler, dann `return 1`
 - [x] `backupctl::config::profiles`: Profilnamen auf stdout
 - [x] `backupctl::config::get PATH [DEFAULT]`: Wert per Punkt-Pfad (`profiles.portal.container`).
       Ohne DEFAULT ist der Wert Pflicht (fehlt/leer → Fehler), mit DEFAULT (auch `""`) optional
@@ -192,15 +192,15 @@ Container nie. Das Passwort des OTOBO-Users geht nur über stdin (SQL von `db_pr
 ### Phase 4: forget ✅
 - [x] `backupctl::config::retention_options`, `--keep N`, ohne Policy Fehler
 - [x] Profile müssen nicht in der Config stehen, `--all` nur Config-Profile
-- [x] `--group-by host,tags`, `restic prune` einmal am Ende, `--dry-run`
+- [x] `--group-by host,tags` (inzwischen `--group-by ''`), `restic prune` einmal am Ende, `--dry-run`
 
 ### Phase 5: restore ✅
-- [x] `backupctl::restic::find_snapshot`: prüft Host und Tag selbst (restic ignoriert sie bei IDs)
+- [x] `backupctl::restic::find_snapshot`: prüft den Tag selbst (restic ignoriert ihn bei IDs)
 - [x] `dir`: Originalpfad mit Bestätigung bzw. `--target DIR`
 - [x] DB: Dump nach `--target` (`umask 077`) oder `--apply` (wird in Phase 7 ersetzt)
 
 ### Phase 6: prune ✅
-- [x] Alle Snapshots des Hosts nach y/N-Bestätigung entfernen, danach `restic prune`
+- [x] Alle Snapshots des Repos nach y/N-Bestätigung entfernen, danach `restic prune`
 
 ### Phase 7: Profiltyp `otobo` statt `postgres`/`mariadb` ✅ (lokal mit Fake-OTOBO getestet, echter Test steht aus)
 - [x] Typ `otobo` mit Pflichtfeld `container`, Typen `postgres`/`mariadb` entfernt,
@@ -210,7 +210,7 @@ Container nie. Das Passwort des OTOBO-Users geht nur über stdin (SQL von `db_pr
 - [x] `backupctl::otobo::db_container`, `db_root_command`, `db_prepare_sql`: DB-Zugriff als root im DB-Container,
       DB und User vor dem Import anlegen/angleichen (SQL mit Passwort über stdin, nie in einer Befehlszeile)
 - [x] `backupctl::otobo::host_home`: Docker über `docker inspect` (Mount `/opt/otobo`), prüft `Kernel/Config.pm` und `var`
-- [x] `BACKUPCTL_OTOBO_DB_SETTINGS` + `backupctl::otobo::db_settings`: Perl liest nur die 5 DB-Werte,
+- [x] `BACKUPCTL_OTOBO_DB_SETTINGS` + `backupctl::otobo::db_settings`: Perl liest nur die 4 DB-Werte (`DatabaseHost` entfällt, weil root im DB-Container arbeitet),
       Bash prüft (nur `DBI:mysql`/`DBI:MariaDB`, kein `{…}`-Passwort) und startet `mysqldump`/`mysql`.
       Ursprünglich war das ein ~95-Zeilen-Perl-Helper mit Postgres, Passwort-Entschlüsselung und
       Port-Parsing, auf Wunsch des Users als Overengineering zurückgebaut
@@ -258,6 +258,10 @@ ohne `--metrics` (Datei unberührt), Repo nicht erreichbar und Lock belegt (alle
 gelöschtes Profil verschwindet, kaputte YAML (Datei unberührt, Hinweis), fehlendes Verzeichnis (Backup läuft, Hinweis).
 Datei von echtem `prometheus-node-exporter` ohne Fehler gelesen. **Nicht getestet:** Alarmregeln in Prometheus.
 
+### Host-Logik entfernt ✅
+- [x] `storage.host`, `BACKUPCTL_HOST` und alle `--host` entfernt (Bucket = Server), Filter in
+      `find_snapshot` nur noch nach Tag, `forget` mit `--group-by ''`, `prune` löscht alles im Repo
+
 ## Bekannte Probleme im aktuellen Code
 
 - Jeder `yq`-Aufruf kostet ~0,1 s (Python), `load` dauert ~1 s, `validate_profile` ~0,6 s.
@@ -266,7 +270,7 @@ Datei von echtem `prometheus-node-exporter` ohne Fehler gelesen. **Nicht geteste
 - Das Skript hat ~2.050 Zeilen. Falls es weiter wächst: Hilfetexte in eigene
   Dateien auslagern (dann Installation mehrerer Dateien nötig).
 - restic wählt beim `dir`-Backup ggf. einen Datei-Snapshot eines `otobo`-Profils als Parent (gleicher
-  Host, überlappende Pfade). Nur Performance, kein Datenproblem.
+  System-Hostname, überlappende Pfade). Nur Performance, kein Datenproblem.
 
 ## Testen ohne root
 
@@ -304,7 +308,7 @@ Prüfbefehle für Docker:
 docker exec otobo-web-1 sh -c 'command -v perl'
 docker exec --user otobo -w /opt/otobo otobo-web-1 perl -I. -IKernel/cpan-lib -MKernel::Config -e '
   my $c = Kernel::Config->new;
-  print "$_=", ($c->Get($_) // ""), "\n" for qw(DatabaseDSN DatabaseHost Database DatabaseUser);
+  print "$_=", ($c->Get($_) // ""), "\n" for qw(DatabaseDSN Database DatabaseUser);
   print "pw_encrypted=", (($c->Get("DatabasePw") // "") =~ /^\{/ ? "yes" : "no"), "\n";'
 docker inspect -f '{{range .Mounts}}{{if eq .Destination "/opt/otobo"}}{{.Source}}{{end}}{{end}}' otobo-web-1
 ```
