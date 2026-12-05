@@ -5,6 +5,8 @@
 
 BACKUPCTL_CONFIG="/etc/backupctl.yml"
 BACKUPCTL_LOCK="/run/lock/backupctl.lock"
+# 0 if the S3 login is empty, so the server isn't set up for backups yet. Set by backupctl::config::load
+BACKUPCTL_S3_CONFIGURED=1
 
 # Textfile collector directory of node_exporter ('monitoring.metrics_dir'), set by
 # backupctl::metrics::load. 'backup --metrics' writes backupctl.prom into it
@@ -380,6 +382,15 @@ function backupctl::util::confirm {
   [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]]
 }
 
+# Succeeds if an S3 login is configured, otherwise prints a notice. Without it the server isn't set
+# up for backups yet, so commands using the repository do nothing and exit with 0.
+function backupctl::config::s3_configured {
+  if [[ "${BACKUPCTL_S3_CONFIGURED}" -eq 0 ]]; then
+    echo "No S3 login configured in ${BACKUPCTL_CONFIG}, nothing to do" >&2
+    return 1
+  fi
+}
+
 # Prints all configured backup profiles, one per line.
 function backupctl::config::profiles {
   yq -r '.profiles | keys | .[]' "${BACKUPCTL_CONFIG}"
@@ -422,9 +433,11 @@ function backupctl::config::retention_options {
 }
 
 #######################################
-# Validates the global configuration.
+# Validates the global configuration. An empty S3 login is valid, then the credentials aren't
+# checked and BACKUPCTL_S3_CONFIGURED is 0.
 # Globals:
 #   BACKUPCTL_CONFIG
+#   BACKUPCTL_S3_CONFIGURED (set)
 # Outputs:
 #   Writes all found errors to stderr
 # Returns:
@@ -434,18 +447,34 @@ function backupctl::config::load {
   local -a errors=()
   local error
   local key
+  local s3_username
+  local s3_password
 
   if ! yq . "${BACKUPCTL_CONFIG}" >/dev/null 2>&1; then
     echo "Configuration file ${BACKUPCTL_CONFIG} is not valid YAML" >&2
     return 1
   fi
 
-  for key in storage.endpoint storage.bucket \
-    credentials.encryption_secret credentials.s3_username credentials.s3_password; do
+  for key in storage.endpoint storage.bucket; do
     if ! backupctl::config::get "${key}" >/dev/null 2>&1; then
       errors+=("Missing setting '${key}'")
     fi
   done
+
+  # Without S3 login the server isn't set up for backups yet, commands using the repository skip.
+  # Only one of both missing is most likely a mistake.
+  s3_username="$(backupctl::config::get credentials.s3_username "" 2>/dev/null)"
+  s3_password="$(backupctl::config::get credentials.s3_password "" 2>/dev/null)"
+  if [[ -z "${s3_username}" && -z "${s3_password}" ]]; then
+    BACKUPCTL_S3_CONFIGURED=0
+  else
+    BACKUPCTL_S3_CONFIGURED=1
+    for key in credentials.encryption_secret credentials.s3_username credentials.s3_password; do
+      if ! backupctl::config::get "${key}" >/dev/null 2>&1; then
+        errors+=("Missing setting '${key}'")
+      fi
+    done
+  fi
 
   if ! yq -e '.profiles | type == "object" and length > 0' "${BACKUPCTL_CONFIG}" >/dev/null 2>&1; then
     errors+=("'profiles' must contain at least one profile")
@@ -1625,6 +1654,7 @@ function backupctl::cmd::snapshots {
 
   backupctl::util::preflight
   backupctl::config::load || exit 1
+  backupctl::config::s3_configured || exit 0
   backupctl::restic::env || exit 1
 
   json="$(backupctl::restic::snapshots_json "${profile}")" || exit 1
@@ -1705,6 +1735,11 @@ function backupctl::cmd::backup {
   backupctl::util::preflight
   backupctl::util::lock
   backupctl::config::load || exit 1
+  # Not set up for backups yet: nothing to do and nothing to record
+  if ! backupctl::config::s3_configured; then
+    trap - EXIT
+    exit 0
+  fi
   backupctl::restic::env || exit 1
   backupctl::restic::init_repo || exit 1
 
@@ -1834,6 +1869,7 @@ function backupctl::cmd::restore {
   backupctl::util::preflight
   backupctl::util::lock
   backupctl::config::load || exit 1
+  backupctl::config::s3_configured || exit 0
   backupctl::restic::env || exit 1
   backupctl::config::validate_profile "${profile}" || exit 1
 
@@ -1930,6 +1966,7 @@ function backupctl::cmd::forget {
   backupctl::util::preflight
   backupctl::util::lock
   backupctl::config::load || exit 1
+  backupctl::config::s3_configured || exit 0
   backupctl::restic::env || exit 1
 
   # '--keep' replaces the configured retention policy
@@ -2028,6 +2065,7 @@ function backupctl::cmd::prune {
   backupctl::util::preflight
   backupctl::util::lock
   backupctl::config::load || exit 1
+  backupctl::config::s3_configured || exit 0
   backupctl::restic::env || exit 1
 
   if ! json="$(restic snapshots --json)"; then

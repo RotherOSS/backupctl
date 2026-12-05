@@ -40,7 +40,7 @@ The configuration is read from `/etc/backupctl/backupctl.yml`, another file can 
 | `retention.keep_*` | Versions kept by `forget`: `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`. Applies to all profiles |
 | `monitoring.metrics_dir` | Optional, textfile collector directory of node_exporter, see [Monitoring](#monitoring) |
 | `credentials.encryption_secret` | Password of the restic repository. **Without it no backup can be restored, store it safely outside the server** |
-| `credentials.s3_username`, `s3_password` | S3 access key and secret |
+| `credentials.s3_username`, `s3_password` | S3 access key and secret. If both are empty, the server isn't set up yet: every command except `profiles` only shows a notice and exits with 0, no metrics are written |
 
 Each server gets its own bucket, the repository is `s3:<endpoint>/<bucket>`. All snapshots in the
 bucket belong to this server, the host name is not used. **Never let two servers back up into the

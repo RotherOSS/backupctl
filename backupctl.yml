@@ -42,6 +42,8 @@ profiles:
 credentials:
   # Password for the restic repository. Without it, backups can't be restored, store it safely!
   encryption_secret: CHANGE_ME
-  # S3 access key and secret, these need to be configured on the S3 storage
+  # S3 access key and secret, these need to be configured on the S3 storage.
+  # If both are empty, the server isn't set up yet: all commands except 'profiles' do nothing
+  # and exit with 0, also the systemd timer.
   s3_username: CHANGE_ME
   s3_password: CHANGE_ME

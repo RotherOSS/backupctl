@@ -61,7 +61,7 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 | Profilnamen | Nur `[A-Za-z0-9_-]`, weil sie als restic-Tag und in Config-Pfaden mit Punkt verwendet werden |
 | Config-Prüfung | Unbekannte Keys in Profilen, in `retention` und in `monitoring` sind Fehler (Tippfehler fallen sofort auf). Globale Fehler brechen ab, ein ungültiges Profil wird nur übersprungen |
 | Verschlüsselung | restic-Repo-Passwort = `credentials.encryption_secret` |
-| S3-Login | `credentials.s3_username`/`s3_password` → `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` |
+| S3-Login | `credentials.s3_username`/`s3_password` → `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. **Beide leer (fehlen oder `""`) = Server noch nicht eingerichtet** (Entscheidung des Users): `config::load` prüft die Credentials dann nicht (auch `encryption_secret` darf fehlen) und setzt `BACKUPCTL_S3_CONFIGURED=0`. Alle Kommandos mit Repo-Zugriff (`backup`, `forget`, `snapshots`, `restore`, `prune`) geben nach `config::load` über `config::s3_configured` einen Hinweis aus und enden mit `exit 0`, `profiles` läuft normal. `backup --metrics` entfernt vorher den EXIT-Trap, die `.prom`-Datei bleibt unberührt. Nur einer der beiden leer bleibt ein Config-Fehler |
 | Config | Standard `/etc/backupctl/backupctl.yml` (root:root, 600), globale Option `--config PATH` |
 | `backup.pl` | **Bewusst nicht verwendet.** Bewertet mit einem großen Kundensystem (DB 5 GB, `var/article` 54 GB, Anhänge im Dateisystem): gzip-Archive verhindern die Deduplizierung, jeden Tag würden ~50 GB neu hochgeladen, ~50 GB Temp-Platz wären nötig, und die Historie wäre bei gleichem Platz viel kürzer. `restore.pl` braucht außerdem eine leere DB. Speicherkosten allein wären kein Argument |
 | Verzeichnisse | `type: dir`, immer vom Host. `restic backup <path>` direkt, kein Exclude (bewusst) |
@@ -261,6 +261,9 @@ Datei von echtem `prometheus-node-exporter` ohne Fehler gelesen. **Nicht geteste
 ### Host-Logik entfernt ✅
 - [x] `storage.host`, `BACKUPCTL_HOST` und alle `--host` entfernt (Bucket = Server), Filter in
       `find_snapshot` nur noch nach Tag, `forget` mit `--group-by ''`, `prune` löscht alles im Repo
+
+### Leerer S3-Login ✅
+- [x] Beide S3-Credentials leer → Kommandos mit Repo-Zugriff überspringen mit Hinweis und `exit 0`, keine Metriken
 
 ## Bekannte Probleme im aktuellen Code
 
