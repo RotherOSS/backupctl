@@ -70,7 +70,7 @@ function backupctl::usage {
   echo "Commands:"
   echo "  backup      Manually creates a backup from a backup target"
   echo "  restore     Restores a backup from a backup target"
-  echo "  prune       Removes all backups from the repository (the bucket of this server)"
+  echo "  prune       Removes all backups from the repository of this server"
   echo "  snapshots   Lists all available versions from a backup target"
   echo "  profiles    Lists all backup targets"
   echo "  forget      Removes old versions from a backup target"
@@ -154,7 +154,8 @@ function backupctl::usage::prune {
   echo "Usage: backupctl prune [options]"
   echo
   echo "Description:"
-  echo "  Removes all backups from the repository, i.e. the bucket of this server."
+  echo "  Removes all backups from the repository of this server (folder 'backupctl'"
+  echo "  in the bucket). Other data in the bucket is not touched."
   echo "  This cannot be undone."
   echo
   echo "Options:"
@@ -602,7 +603,8 @@ function backupctl::restic::env {
   endpoint="$(backupctl::config::get storage.endpoint)" || return 1
   bucket="$(backupctl::config::get storage.bucket)" || return 1
 
-  export RESTIC_REPOSITORY="s3:${endpoint%/}/${bucket}"
+  # Fixed folder, so the bucket of the server can hold data of other tools as well
+  export RESTIC_REPOSITORY="s3:${endpoint%/}/${bucket%/}/backupctl"
   RESTIC_PASSWORD="$(backupctl::config::get credentials.encryption_secret)" || return 1
   AWS_ACCESS_KEY_ID="$(backupctl::config::get credentials.s3_username)" || return 1
   AWS_SECRET_ACCESS_KEY="$(backupctl::config::get credentials.s3_password)" || return 1

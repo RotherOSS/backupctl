@@ -36,15 +36,16 @@ The configuration is read from `/etc/backupctl/backupctl.yml`, another file can 
 | Setting | Description |
 |---|---|
 | `storage.endpoint` | S3 endpoint, without scheme `https` is used |
-| `storage.bucket` | S3 bucket, one per server. The repository is stored directly in it |
+| `storage.bucket` | S3 bucket, one per server. The repository is stored in its folder `backupctl` |
 | `retention.keep_*` | Versions kept by `forget`: `keep_last`, `keep_hourly`, `keep_daily`, `keep_weekly`, `keep_monthly`, `keep_yearly`. Applies to all profiles |
 | `monitoring.metrics_dir` | Optional, textfile collector directory of node_exporter, see [Monitoring](#monitoring) |
 | `credentials.encryption_secret` | Password of the restic repository. **Without it no backup can be restored, store it safely outside the server** |
 | `credentials.s3_username`, `s3_password` | S3 access key and secret. If both are empty, the server isn't set up yet: every command except `profiles` only shows a notice and exits with 0, no metrics are written |
 
-Each server gets its own bucket, the repository is `s3:<endpoint>/<bucket>`. All snapshots in the
-bucket belong to this server, the host name is not used. **Never let two servers back up into the
-same bucket**, `forget` and `prune` would treat their snapshots as one.
+Each server gets its own bucket, the repository is `s3:<endpoint>/<bucket>/backupctl`. All snapshots
+in it belong to this server, the host name is not used. **Never let two servers back up into the
+same bucket**, `forget` and `prune` would treat their snapshots as one. The rest of the bucket can be
+used by other tools, `backupctl` only touches the folder `backupctl`.
 
 ### Profiles
 

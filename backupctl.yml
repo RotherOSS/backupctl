@@ -4,8 +4,9 @@
 storage:
   # S3 endpoint without scheme (https is used), e.g. s3.eu-central-1.amazonaws.com
   endpoint: s3.example.com
-  # Each server needs its own bucket, the restic repository is stored directly in it.
-  # All snapshots in the bucket belong to this server, never share a bucket between servers.
+  # Each server needs its own bucket, the restic repository is stored in its folder 'backupctl'.
+  # All snapshots in it belong to this server, never let two servers back up into the same bucket.
+  # Other tools may use the rest of the bucket.
   bucket: otobo-example-com
 
 # Versions to keep when running 'backupctl forget', applies to all profiles.

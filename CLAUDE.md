@@ -55,7 +55,7 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 | Thema | Entscheidung |
 |---|---|
 | Profiltypen | **`otobo` und `dir`**. Die Typen `postgres`/`mariadb` entfallen (Phase 7) |
-| Repo-Layout | **Ein Bucket pro Host**, das restic-Repo liegt direkt im Bucket: `s3:<endpoint>/<bucket>` (früher Unterordner `<bucket>/<host>`, auf Wunsch des Users geändert). Snapshots nur mit `--tag <profil>` |
+| Repo-Layout | **Ein Bucket pro Host**, das restic-Repo liegt im festen Unterordner `backupctl`: `s3:<endpoint>/<bucket>/backupctl` (Entscheidung des Users, nicht konfigurierbar). So kann der Bucket auch Daten anderer Tools aufnehmen. Andere Tools dürfen aber nie in dieses Repo sichern (`forget --group-by ''` und `prune` gehen davon aus, dass alle Snapshots von backupctl sind). Historie: erst `<bucket>/<host>`, dann direkt im Bucket (Hostname im Pfad war das Problem), jetzt fester Name. Snapshots nur mit `--tag <profil>` |
 | Host | **Keine Host-Logik** (Entscheidung des Users): Der Bucket gehört immer genau einem Server, daher kein `--host`, kein `storage.host`, kein `BACKUPCTL_HOST`. restic speichert trotzdem den System-Hostnamen im Snapshot, backupctl wertet ihn nie aus. `forget` gruppiert mit `--group-by ''`, damit ein geänderter Hostname die Versionen nicht aufteilt. Zwei Server dürfen nie in denselben Bucket sichern |
 | S3-Region | Keine, wird nicht gebraucht |
 | Profilnamen | Nur `[A-Za-z0-9_-]`, weil sie als restic-Tag und in Config-Pfaden mit Punkt verwendet werden |
@@ -94,7 +94,7 @@ Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederhe
 ```yml
 storage:
   endpoint: s3.example.com        # ohne Schema → https, http://… für lokale Tests möglich
-  bucket: otobo-example-com      # ein Bucket pro Host, Repo liegt direkt darin
+  bucket: otobo-example-com      # ein Bucket pro Host, Repo liegt in <bucket>/backupctl
 
 retention:                        # gilt für alle Profile, Werte optional
   keep_daily: 7
@@ -132,7 +132,7 @@ Alle Kommandos brauchen root (`EUID` prüfen) und laden vorher die Config.
 | `backup PROFILE... \| --all [--metrics]` | Repo ggf. initialisieren, je Profil sichern, Fehler sammeln. `--metrics` schreibt das Ergebnis je Profil für node_exporter |
 | `forget PROFILE... \| --all [--keep N] [--dry-run]` | Retention anwenden (bei `otobo` pro Lauf), danach einmal `prune` |
 | `restore PROFILE [SNAPSHOT] [--target DIR] [--files-only] [--database-only] [-y]` | `SNAPSHOT`: ID eines der beiden Teile, Lauf-Tag oder `latest` (Standard) |
-| `prune [-y]` | Alle Snapshots im Repo (Bucket) löschen, nach Bestätigung |
+| `prune [-y]` | Alle Snapshots im Repo (`<bucket>/backupctl`) löschen, nach Bestätigung. Rest des Buckets bleibt |
 
 ## OTOBO-Umgebung ermitteln (Phase 7)
 
@@ -264,6 +264,10 @@ Datei von echtem `prometheus-node-exporter` ohne Fehler gelesen. **Nicht geteste
 
 ### Leerer S3-Login ✅
 - [x] Beide S3-Credentials leer → Kommandos mit Repo-Zugriff überspringen mit Hinweis und `exit 0`, keine Metriken
+
+### Repo im Unterordner `backupctl` ✅
+- [x] `restic::env`: `s3:<endpoint>/<bucket>/backupctl`. Bestehende Repos im Bucket-Root müssen verschoben werden
+      (Objekte nach `backupctl/` kopieren, restic-Repos sind nicht an ihren Pfad gebunden)
 
 ## Bekannte Probleme im aktuellen Code
 
