@@ -1,6 +1,6 @@
 [Unit]
 Description=Back up OTOBO and directories with backupctl
-Documentation=file:///opt/otobo/backupctl/README.md
+Documentation=https://github.com/RotherOSS/backupctl
 Wants=network-online.target
 After=network-online.target docker.service
 

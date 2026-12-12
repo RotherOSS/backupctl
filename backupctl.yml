@@ -1,5 +1,5 @@
 # Example configuration for backupctl.
-# Install as /etc/backupctl/backupctl.yml (owner root:root, mode 600), it contains secrets.
+# Install as /etc/backupctl.yml (owner root:root, mode 600), it contains secrets.
 
 storage:
   # S3 endpoint without scheme (https is used), e.g. s3.eu-central-1.amazonaws.com

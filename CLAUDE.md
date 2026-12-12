@@ -1,117 +1,118 @@
 # backupctl
 
-Bash-CLI, das auf dedizierten Servern **OTOBO-Docker-Installationen** (Config, Datenbank, `var/`) und beliebige
-Verzeichnisse mit `restic` verschlüsselt in einen S3-Speicher sichert, wiederherstellt und aufräumt.
+Bash CLI that backs up **OTOBO Docker installations** (config, database, `var/`) and arbitrary
+directories on dedicated servers with `restic` into an S3 storage (encrypted), restores them and cleans
+them up.
 
-## Zusammenarbeit
+## Collaboration
 
-- Ursprünglich schreibt der User den Code und Claude reviewt. **Seit Phase 0 implementiert Claude
-  die Phasen auf ausdrücklichen Wunsch des Users**, der User testet und reviewt.
-- **Bei offenen Fragen immer im Chat nachfragen, nicht raten** (ausdrücklicher Wunsch des Users).
-  Selbst getroffene kleinere Entscheidungen am Ende einer Phase transparent auflisten.
-- Erklärungen auf Deutsch, Code, Kommentare und Ausgaben des Tools auf Englisch.
-- Erledigte Schritte unten in der Roadmap abhaken.
+- Originally the user writes the code and Claude reviews it. **Since phase 0 Claude implements the
+  phases at the explicit request of the user**, the user tests and reviews.
+- **Always ask in the chat when something is unclear, don't guess** (explicit request of the user).
+  List minor decisions made on your own transparently at the end of a phase.
+- Explanations in German; code, comments and the output of the tool in English.
+- Check off finished steps in the roadmap below.
 
-## Umgebung
+## Environment
 
-- Ubuntu 24.04, Bash 5.2, restic 0.16.4, Docker
-- **Ausrollen nur auf neuen Hosts mit Docker Compose V2** (Container-Namen mit Bindestrich, z. B.
-  `otobo-web-1`). Alte Systeme mit `docker-compose` v1 (`otobo_web_1`) sind kein Ziel
-- **Nur OTOBO in Docker, keine nativen Installationen.** Die native Variante (`runtime: native`,
-  `home`, `runuser`) wurde wieder entfernt, ebenso das Feld `runtime`
-- **`yq` ist der Python/jq-Wrapper (kislyuk, `apt install yq`), nicht mikefarah/yq.**
-  - Syntax ist jq: `-r` für Rohtext (sonst `"file_test"` mit Quotes)
-  - Bash-Werte mit `--arg`, nicht mit `strenv()` übergeben:
+- Ubuntu 24.04 or later, Bash 5.2, restic 0.16.4, Docker
+- **Only rolled out on new hosts with Docker Compose V2** (container names with hyphens, e.g.
+  `otobo-web-1`). Old systems with `docker-compose` v1 (`otobo_web_1`) are not a target
+- **Only OTOBO in Docker, no native installations.** The native variant (`runtime: native`,
+  `home`, `runuser`) was removed again, as was the `runtime` field
+- **`yq` is the Python/jq wrapper (kislyuk, `apt install yq`), not mikefarah/yq.**
+  - The syntax is jq: `-r` for raw text (otherwise `"file_test"` with quotes)
+  - Pass Bash values with `--arg`, not with `strenv()`:
     `yq -r --arg p "${profile}" '.profiles[$p].type' "${BACKUPCTL_CONFIG}"`
-  - `-e` liefert Exit-Code 1 bei `null`/`false` (Pflichtfelder, `has()`)
-  - Kann keine JSON-Lines (mehrere JSON-Objekte hintereinander) lesen
+  - `-e` returns exit code 1 for `null`/`false` (required fields, `has()`)
+  - Can't read JSON Lines (several JSON objects in a row)
 - restic 0.16:
-  - kein `--stdin-from-command` (erst ab 0.17), Dumps werden per Pipe übergeben, daher `set -o pipefail`
-  - gestreamte Daten (`--stdin`) und Dateien können **nicht** in einem Snapshot landen
-  - `--tag` (und `--host`) werden bei expliziten Snapshot-IDs **ignoriert**
-  - `--group-by ''` bildet eine einzige Gruppe (weder Host noch Pfade noch Tags)
-  - ein fehlgeschlagener Dump in der Pipe erzeugt trotzdem einen Snapshot
-  - `restore` kann keine überzähligen Dateien löschen (kein `--delete`)
-  - Repos ab 0.14 sind komprimiert (zstd)
+  - no `--stdin-from-command` (only from 0.17), dumps are passed through a pipe, hence `set -o pipefail`
+  - streamed data (`--stdin`) and files can **not** end up in the same snapshot
+  - `--tag` (and `--host`) are **ignored** for explicit snapshot IDs
+  - `--group-by ''` creates a single group (neither host nor paths nor tags)
+  - a failed dump in the pipe still creates a snapshot
+  - `restore` can't delete surplus files (no `--delete`)
+  - repositories from 0.14 on are compressed (zstd)
 
-## Code-Konventionen
+## Code conventions
 
-- Einrückung 2 Spaces (`.editorconfig`)
-- Funktionsnamen: `backupctl::<bereich>::<name>` (`usage`, `cmd`, `config`, `restic`, `util`, `backup`,
-  `restore`, `otobo`)
-- Variablen immer als `"${var}"`, Arrays als `"${arr[@]}"`
-- `local` und Zuweisung aus `$(…)` trennen, wenn der Exit-Code gebraucht wird
-- Fehler/Hinweise auf stderr (`>&2`), Nutzdaten auf stdout
-- Funktionen, die in `$(…)` laufen, beenden mit `return 1`, der Aufrufer macht `|| exit 1`
-- Kommentar über jeder Funktion: Einzeiler, bei komplexen Funktionen Google-Style-Block
-- Werte aus Funktionen über stdout zurückgeben, Aufrufer liest mit `mapfile -t arr < <(…)`
-- Skript bleibt sourcebar (Guard am Ende)
-- Bei Pipes `A | B` zuerst den Exit-Code von **B** (`PIPESTATUS[1]`) auswerten: Bricht B ab, scheitert
-  A danach mit SIGPIPE (141) und wäre sonst fälschlich die gemeldete Ursache (so beim Restore mit
-  „Access denied“ aufgefallen)
+- Indentation 2 spaces (`.editorconfig`)
+- Function names: `backupctl::<area>::<name>` (`usage`, `cmd`, `config`, `restic`, `util`, `backup`,
+  `restore`, `otobo`, `metrics`, `forget`)
+- Always write variables as `"${var}"`, arrays as `"${arr[@]}"`
+- Separate `local` and the assignment from `$(…)` when the exit code is needed
+- Errors/notices to stderr (`>&2`), payload to stdout
+- Functions that run in `$(…)` end with `return 1`, the caller does `|| exit 1`
+- Comment above every function: one line, a Google style block for complex functions
+- Return values from functions via stdout, the caller reads them with `mapfile -t arr < <(…)`
+- The script stays sourceable (guard at the end)
+- For pipes `A | B` check the exit code of **B** (`PIPESTATUS[1]`) first: if B aborts, A then fails
+  with SIGPIPE (141) and would otherwise be reported as the cause by mistake (noticed during a restore
+  with "Access denied")
 
-## Architektur-Entscheidungen
+## Architecture decisions
 
-| Thema | Entscheidung |
+| Topic | Decision |
 |---|---|
-| Profiltypen | **`otobo` und `dir`**. Die Typen `postgres`/`mariadb` entfallen (Phase 7) |
-| Repo-Layout | **Ein Bucket pro Host**, das restic-Repo liegt im festen Unterordner `backupctl`: `s3:<endpoint>/<bucket>/backupctl` (Entscheidung des Users, nicht konfigurierbar). So kann der Bucket auch Daten anderer Tools aufnehmen. Andere Tools dürfen aber nie in dieses Repo sichern (`forget --group-by ''` und `prune` gehen davon aus, dass alle Snapshots von backupctl sind). Historie: erst `<bucket>/<host>`, dann direkt im Bucket (Hostname im Pfad war das Problem), jetzt fester Name. Snapshots nur mit `--tag <profil>` |
-| Host | **Keine Host-Logik** (Entscheidung des Users): Der Bucket gehört immer genau einem Server, daher kein `--host`, kein `storage.host`, kein `BACKUPCTL_HOST`. restic speichert trotzdem den System-Hostnamen im Snapshot, backupctl wertet ihn nie aus. `forget` gruppiert mit `--group-by ''`, damit ein geänderter Hostname die Versionen nicht aufteilt. Zwei Server dürfen nie in denselben Bucket sichern |
-| S3-Region | Keine, wird nicht gebraucht |
-| Profilnamen | Nur `[A-Za-z0-9_-]`, weil sie als restic-Tag und in Config-Pfaden mit Punkt verwendet werden |
-| Config-Prüfung | Unbekannte Keys in Profilen, in `retention` und in `monitoring` sind Fehler (Tippfehler fallen sofort auf). Globale Fehler brechen ab, ein ungültiges Profil wird nur übersprungen |
-| Verschlüsselung | restic-Repo-Passwort = `credentials.encryption_secret` |
-| S3-Login | `credentials.s3_username`/`s3_password` → `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. **Beide leer (fehlen oder `""`) = Server noch nicht eingerichtet** (Entscheidung des Users): `config::load` prüft die Credentials dann nicht (auch `encryption_secret` darf fehlen) und setzt `BACKUPCTL_S3_CONFIGURED=0`. Alle Kommandos mit Repo-Zugriff (`backup`, `forget`, `snapshots`, `restore`, `prune`) geben nach `config::load` über `config::s3_configured` einen Hinweis aus und enden mit `exit 0`, `profiles` läuft normal. `backup --metrics` entfernt vorher den EXIT-Trap, die `.prom`-Datei bleibt unberührt. Nur einer der beiden leer bleibt ein Config-Fehler |
-| Config | Standard `/etc/backupctl/backupctl.yml` (root:root, 600), globale Option `--config PATH` |
-| `backup.pl` | **Bewusst nicht verwendet.** Bewertet mit einem großen Kundensystem (DB 5 GB, `var/article` 54 GB, Anhänge im Dateisystem): gzip-Archive verhindern die Deduplizierung, jeden Tag würden ~50 GB neu hochgeladen, ~50 GB Temp-Platz wären nötig, und die Historie wäre bei gleichem Platz viel kürzer. `restore.pl` braucht außerdem eine leere DB. Speicherkosten allein wären kein Argument |
-| Verzeichnisse | `type: dir`, immer vom Host. `restic backup <path>` direkt, kein Exclude (bewusst) |
-| Fehler | Bei mehreren Profilen weitermachen, Fehler sammeln, am Ende `exit 1`, wenn eins fehlschlug |
-| Retention | **Nur eine globale** Policy (`retention`), gilt für alle Profile. `forget --keep N` ersetzt sie durch `--keep-last N` |
-| Dir-Restore | Ohne `--target` an den Originalpfad **darüber schreiben** (zusätzliche Dateien bleiben). Vorher Bestätigung, `-y` überspringt sie |
-| Bestätigung | `backupctl::util::confirm`: ohne Terminal und ohne `-y` immer Abbruch |
-| Zeitplan | systemd-Timer im Repo: `backup --all --metrics`, danach `forget --all` |
-| Monitoring | **Nur pro Profil, nur bei `backup --metrics`** (steht nur in der systemd-Unit, interaktive Läufe schreiben nichts). Datei `backupctl.prom` im Verzeichnis `monitoring.metrics_dir` (optional, kein Standard; fehlt es, schreibt `--metrics` nichts und gibt einen Hinweis aus, Entscheidung des Users). `metrics::load` liest den Key selbst, weil es auch im EXIT-Trap vor `config::load` läuft (`BACKUPCTL_METRICS_DIR`). Metriken: `backupctl_backup_success`, `_last_success_timestamp_seconds` (0 = nie), `_last_run_timestamp_seconds`, `_duration_seconds`, Label `profile`. Die Datei ist zugleich der Zustand: alte Werte einlesen, nur Profile aus der Config schreiben (gelöschte verschwinden beim nächsten Lauf). Nach **jedem** Profil atomar schreiben (Temp-Datei ohne `.prom`, `mv`). Scheitert die Vorbereitung (Preflight, Lock, Config, `restic::env`, `init_repo`), setzt ein EXIT-Trap **alle** Config-Profile auf `success=0` (Entscheidung des Users). Schreibfehler/fehlendes Verzeichnis: nur Warnung, Backup unberührt. Lauf-/Kommando-Ebene überwacht der systemd-Collector von node_exporter (`node_systemd_unit_state`) |
+| Profile types | **`otobo` and `dir`**. The types `postgres`/`mariadb` were dropped (phase 7) |
+| Repository layout | **One bucket per host**, the restic repository is in the fixed folder `backupctl`: `s3:<endpoint>/<bucket>/backupctl` (decision of the user, not configurable). So the bucket can hold data of other tools as well. Other tools must never back up into this repository, though (`forget --group-by ''` and `prune` assume that all snapshots belong to backupctl). History: first `<bucket>/<host>`, then directly in the bucket (the host name in the path was the problem), now a fixed name. Snapshots only with `--tag <profile>` |
+| Host | **No host logic** (decision of the user): the bucket always belongs to exactly one server, so no `--host`, no `storage.host`, no `BACKUPCTL_HOST`. restic still stores the system host name in each snapshot, backupctl never evaluates it. `forget` groups with `--group-by ''`, so a changed host name doesn't split the versions. Two servers must never back up into the same bucket |
+| S3 region | None, not needed |
+| Profile names | Only `[A-Za-z0-9_-]`, because they are used as restic tags and in dot separated config paths |
+| Config validation | Unknown keys in profiles, in `retention` and in `monitoring` are errors (typos show up immediately). Global errors abort, an invalid profile is only skipped |
+| Encryption | restic repository password = `credentials.encryption_secret` |
+| S3 login | `credentials.s3_username`/`s3_password` → `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`. **Both empty (missing or `""`) = server not set up yet** (decision of the user): `config::load` doesn't check the credentials then (`encryption_secret` may be missing as well) and sets `BACKUPCTL_S3_CONFIGURED=0`. All commands accessing the repository (`backup`, `forget`, `snapshots`, `restore`, `prune`) print a notice via `config::s3_configured` after `config::load` and end with `exit 0`, `profiles` works normally. `backup --metrics` removes the EXIT trap first, the `.prom` file stays untouched. Only one of both empty is still a config error |
+| Config | Default `/etc/backupctl.yml` (root:root, 600), global option `--config PATH`. The same on the hosts set up with Ansible (decision of the user, the docs used to say `/etc/backupctl/backupctl.yml` by mistake) |
+| `backup.pl` | **Not used on purpose.** Evaluated with a large customer system (DB 5 GB, `var/article` 54 GB, attachments in the file system): gzip archives prevent deduplication, ~50 GB would be uploaded every day, ~50 GB of temporary space would be needed, and the history would be much shorter for the same storage. `restore.pl` also needs an empty database. Storage costs alone wouldn't be an argument |
+| Directories | `type: dir`, always from the host. `restic backup <path>` directly, no excludes (on purpose) |
+| Errors | With several profiles continue, collect the errors, `exit 1` at the end if one failed |
+| Retention | **Only one global** policy (`retention`), applies to all profiles. `forget --keep N` replaces it with `--keep-last N` |
+| Dir restore | Without `--target` **overwrite** the original path (additional files are kept). Confirmation first, `-y` skips it |
+| Confirmation | `backupctl::util::confirm`: without a terminal and without `-y` always abort |
+| Schedule | systemd timer in the repository: `backup --all --metrics`, then `forget --all` |
+| Monitoring | **Only per profile, only with `backup --metrics`** (only set in the systemd unit, interactive runs write nothing). File `backupctl.prom` in the directory `monitoring.metrics_dir` (optional, no default; without it `--metrics` writes nothing and prints a notice, decision of the user). `metrics::load` reads the key itself, because it also runs in the EXIT trap before `config::load` (`BACKUPCTL_METRICS_DIR`). Metrics: `backupctl_backup_success`, `_last_success_timestamp_seconds` (0 = never), `_last_run_timestamp_seconds`, `_duration_seconds`, label `profile`. The file is the state at the same time: read the old values, write only profiles of the config (removed ones disappear with the next run). Write atomically after **every** profile (temporary file without `.prom`, `mv`). If the preparation fails (preflight, lock, config, `restic::env`, `init_repo`), an EXIT trap sets **all** config profiles to `success=0` (decision of the user). Write errors/missing directory: only a warning, the backup is not affected. The run/command level is monitored by the systemd collector of node_exporter (`node_systemd_unit_state`) |
 
-### Profiltyp `otobo` (Phase 7)
+### Profile type `otobo` (phase 7)
 
-| Thema | Entscheidung |
+| Topic | Decision |
 |---|---|
-| Umfang | `Kernel/Config.pm`, `Kernel/Config/Files/`, `Custom/`, `var/` und die Datenbank. Code und Pakete kommen aus Image bzw. Installation, Pakete stehen außerdem in der DB (`Admin::Package::ReinstallAll`) |
-| Docker | Nur Docker. Einziges Feld neben `type` ist `container` (Pflicht, der Web-Container, z. B. `otobo-web-1`) |
-| Dateien bei Docker | Host-Pfad von `/opt/otobo` dynamisch über `docker inspect` (Mount mit Destination `/opt/otobo`). restic sichert die Dateien **direkt auf dem Host** (schnell inkrementell, kein Streamen von 56 GB pro Nacht) |
-| DB-Typ und Login | **Dynamisch aus `Kernel::Config`** (`DatabaseDSN`, `Database`, `DatabaseUser`, `DatabasePw`). **Dump und Import laufen als DB-root im DB-Container** (Entscheidung des Users, Variante B). Der DB-Container wird über die Compose-Labels gefunden (Service `db` im selben Projekt wie der Web-Container), das Root-Passwort kommt aus seiner Umgebung (`MARIADB_ROOT_PASSWORD`, sonst `MYSQL_ROOT_PASSWORD`). Aus `Config.pm` werden nur DB-Name, User und Passwort gebraucht. **Nur MySQL/MariaDB mit unverschlüsseltem Passwort** |
-| Snapshots | **Zwei Snapshots pro Lauf**, DB weiterhin gestreamt (kein Dump auf der Platte). Tags: `<profil>`, `files` bzw. `database`, `run-<UTC-Zeitstempel>`. Das Lauf-Tag verknüpft beide Teile |
-| Teilfehler | Schlägt ein Teil fehl, werden **beide** Snapshots des Laufs entfernt, das Profil gilt als fehlgeschlagen. Im Repo gibt es nur vollständige Läufe. **Ausnahme:** restic-Exit-Code 3 beim Datei-Teil (einzelne Dateien nicht lesbar) → Lauf bleibt erhalten, Profil zählt trotzdem als fehlgeschlagen (Meldung, `exit 1`). Eine dauerhaft unlesbare Datei soll nicht jedes Backup verhindern |
-| Retention | Auf Lauf-Ebene: Entscheidung anhand der DB-Snapshots (`forget --dry-run --json`), danach alle Snapshots der verworfenen Läufe entfernen. So bleiben Dateien und DB immer paarweise erhalten |
-| Restore | Standard: Dateien **und** DB einspielen, dann Cache leeren und Config neu bauen, nach Bestätigung. `--files-only`/`--database-only` schränken ein. `--target DIR` legt Dateien und Dump nur ab, ohne etwas einzuspielen |
-| Restore-Ziel | Immer ins **aktuelle** OTOBO-Home (aus dem `/opt/otobo`-Mount des Containers ermittelt), nicht in den Pfad aus dem Snapshot. So funktioniert auch der Umzug auf einen neuen Server bzw. ein anderes Volume |
-| Dienste | **backupctl hält nichts an.** Vor dem Restore Hinweis, Daemon/Webserver selbst zu stoppen. Danach `Maint::Cache::Delete` und `Maint::Config::Rebuild` |
-| DB-Import | Vorher als root: `CREATE DATABASE IF NOT EXISTS`, `CREATE USER IF NOT EXISTS` + `ALTER USER` mit dem Passwort aus der **wiederhergestellten** `Config.pm`, `GRANT`. Damit klappt der Restore auch auf einem frischen OTOBO ohne Installer. Danach Import über die bestehende DB (Dump ersetzt seine Tabellen, andere Tabellen bleiben) |
-| Artikel im Dateisystem | `Ticket::Article::Backend::MIMEBase::ArticleDataDir` wird aus `Kernel::Config` gelesen (Platzhalter wie `<OTOBO_CONFIG_Home>` ersetzt). Liegt es außerhalb von `<home>/var` und existiert, kommt es als zusätzlicher Pfad in den Datei-Snapshot, **unabhängig von `ArticleStorage`** (nach einem Backend-Wechsel liegen alte Artikel oft noch im alten Backend). Container-Pfad über den längsten passenden Mount in den Host-Pfad übersetzen. Kein Mount → nur dieses Verzeichnis überspringen, Rest sichern, Profil gilt als fehlgeschlagen (laut User kommt das normalerweise nicht vor). Restore: in das `ArticleDataDir` der **wiederhergestellten** Config |
+| Scope | `Kernel/Config.pm`, `Kernel/Config/Files/`, `Custom/`, `var/` and the database. Code and packages come from the image or installation, packages are also stored in the database (`Admin::Package::ReinstallAll`) |
+| Docker | Docker only. The only field besides `type` is `container` (required, the web container, e.g. `otobo-web-1`) |
+| Files with Docker | Host path of `/opt/otobo` determined dynamically with `docker inspect` (mount with destination `/opt/otobo`). restic backs up the files **directly on the host** (fast and incremental, no streaming of 56 GB every night) |
+| DB type and login | **Read dynamically from `Kernel::Config`** (`DatabaseDSN`, `Database`, `DatabaseUser`, `DatabasePw`). **Dump and import run as database root in the database container** (decision of the user, variant B). The database container is found via the Compose labels (service `db` in the same project as the web container), the root password comes from its environment (`MARIADB_ROOT_PASSWORD`, otherwise `MYSQL_ROOT_PASSWORD`). Only database name, user and password are needed from `Config.pm`. **Only MySQL/MariaDB with an unencrypted password** |
+| Snapshots | **Two snapshots per run**, the database is still streamed (no dump on disk). Tags: `<profile>`, `files` or `database`, `run-<UTC timestamp>`. The run tag links both parts |
+| Partial failures | If one part fails, **both** snapshots of the run are removed, the profile counts as failed. The repository only contains complete runs. **Exception:** restic exit code 3 for the files part (single files not readable) → the run is kept, the profile still counts as failed (message, `exit 1`). A permanently unreadable file shouldn't prevent every backup |
+| Retention | On run level: decided based on the database snapshots (`forget --dry-run --json`), then all snapshots of the discarded runs are removed. So files and database are always kept as a pair |
+| Restore | Default: restore files **and** database, then delete the cache and rebuild the config, after confirmation. `--files-only`/`--database-only` restrict it. `--target DIR` only writes files and dump to a directory without restoring anything |
+| Restore target | Always into the **current** OTOBO home (determined from the `/opt/otobo` mount of the container), not into the path from the snapshot. So moving to a new server or another volume works as well |
+| Services | **backupctl doesn't stop anything.** Before the restore a notice to stop the daemon/web server yourself. Afterwards `Maint::Cache::Delete` and `Maint::Config::Rebuild` |
+| DB import | First as root: `CREATE DATABASE IF NOT EXISTS`, `CREATE USER IF NOT EXISTS` + `ALTER USER` with the password from the **restored** `Config.pm`, `GRANT`. So the restore also works on a fresh OTOBO without running the installer. Then import over the existing database (the dump replaces its tables, other tables are kept) |
+| Articles in the file system | `Ticket::Article::Backend::MIMEBase::ArticleDataDir` is read from `Kernel::Config` (placeholders like `<OTOBO_CONFIG_Home>` replaced). If it is outside of `<home>/var` and exists, it is added as an additional path to the files snapshot, **independent of `ArticleStorage`** (after switching the backend old articles often remain in the old backend). Translate the container path into the host path via the longest matching mount. No mount → skip only this directory, back up the rest, the profile counts as failed (according to the user this normally doesn't happen). Restore: into the `ArticleDataDir` of the **restored** config |
 
-## Config-Schema (Ziel ab Phase 7)
+## Config schema (target since phase 7)
 
 ```yml
 storage:
-  endpoint: s3.example.com        # ohne Schema → https, http://… für lokale Tests möglich
-  bucket: otobo-example-com      # ein Bucket pro Host, Repo liegt in <bucket>/backupctl
+  endpoint: s3.example.com        # without scheme → https, http://… possible for local tests
+  bucket: otobo-example-com       # one bucket per host, the repository is in <bucket>/backupctl
 
-retention:                        # gilt für alle Profile, Werte optional
+retention:                        # applies to all profiles, all values optional
   keep_daily: 7
   keep_weekly: 4
   keep_monthly: 6
 
-monitoring:                       # optional, ohne metrics_dir schreibt --metrics nichts
+monitoring:                       # optional, without metrics_dir --metrics writes nothing
   metrics_dir: /var/lib/node_exporter
 
 profiles:
   portal:
-    type: otobo                   # Pflicht: otobo | dir
-    container: otobo-web-1        # Pflicht bei otobo: Name des Web-Containers
+    type: otobo                   # required: otobo | dir
+    container: otobo-web-1        # required for otobo: name of the web container
 
   compose:
     type: dir
-    path: /opt/otobo-docker       # Pflicht bei dir, z. B. für docker-compose.yml und .env
+    path: /opt/otobo-docker       # required for dir, e.g. for docker-compose.yml and .env
 
 credentials:
   encryption_secret: …
@@ -119,175 +120,178 @@ credentials:
   s3_password: …
 ```
 
-`backupctl.yml` im Repo ist nur ein Beispiel. Echte Secrets gehören nie ins Git.
+`backupctl.yml` in the repository is only an example. Real secrets never belong in Git.
 
-## Kommandos (Soll-Verhalten)
+## Commands (intended behavior)
 
-Alle Kommandos brauchen root (`EUID` prüfen) und laden vorher die Config.
+All commands need root (check `EUID`) and load the config first.
 
-| Kommando | Verhalten |
+| Command | Behavior |
 |---|---|
-| `profiles` | Profile mit Typ und Ziel (Pfad bzw. Container) |
-| `snapshots PROFILE` | `dir`: Snapshots wie bisher. `otobo`: ein Eintrag pro Lauf (Zeit, Lauf, ID Dateien, ID DB) |
-| `backup PROFILE... \| --all [--metrics]` | Repo ggf. initialisieren, je Profil sichern, Fehler sammeln. `--metrics` schreibt das Ergebnis je Profil für node_exporter |
-| `forget PROFILE... \| --all [--keep N] [--dry-run]` | Retention anwenden (bei `otobo` pro Lauf), danach einmal `prune` |
-| `restore PROFILE [SNAPSHOT] [--target DIR] [--files-only] [--database-only] [-y]` | `SNAPSHOT`: ID eines der beiden Teile, Lauf-Tag oder `latest` (Standard) |
-| `prune [-y]` | Alle Snapshots im Repo (`<bucket>/backupctl`) löschen, nach Bestätigung. Rest des Buckets bleibt |
+| `profiles` | Profiles with type and target (path or container) |
+| `snapshots PROFILE` | `dir`: snapshots as before. `otobo`: one entry per run (time, run, ID files, ID database) |
+| `backup PROFILE... \| --all [--metrics]` | Initialize the repository if needed, back up each profile, collect errors. `--metrics` writes the result of each profile for node_exporter |
+| `forget PROFILE... \| --all [--keep N] [--dry-run]` | Apply the retention policy (per run for `otobo`), then `prune` once |
+| `restore PROFILE [SNAPSHOT] [--target DIR] [--files-only] [--database-only] [-y]` | `SNAPSHOT`: ID of one of both parts, run tag or `latest` (default) |
+| `prune [-y]` | Remove all snapshots in the repository (`<bucket>/backupctl`) after confirmation. The rest of the bucket is kept |
 
-## OTOBO-Umgebung ermitteln (Phase 7)
+## Determining the OTOBO environment (phase 7)
 
-OTOBO-Befehle (Perl, Console) laufen über den „Runner“ `docker exec -i --user otobo --workdir /opt/otobo <container>`.
-DB-Befehle laufen als root über `backupctl::otobo::db_root_command` im DB-Container.
-Das OTOBO-Home auf dem Host (für restic) liefert `docker inspect` (Mount mit Destination `/opt/otobo` → `Source`).
+OTOBO commands (Perl, console) run via the "runner" `docker exec -i --user otobo --workdir /opt/otobo <container>`.
+Database commands run as root via `backupctl::otobo::db_root_command` in the database container.
+The OTOBO home on the host (for restic) comes from `docker inspect` (mount with destination `/opt/otobo` → `Source`).
 
-**Bewusst einfach gehalten:** Perl liest im Web-Container nur `DatabaseDSN`,
-`Database`, `DatabaseUser` und `DatabasePw` aus `Kernel::Config` (`BACKUPCTL_OTOBO_DB_SETTINGS`).
-Prüfen macht Bash (`backupctl::otobo::db_settings`: nur `DBI:mysql`/`DBI:MariaDB`, kein `{…}`-Passwort,
-DB- und User-Name nur `[A-Za-z0-9_]`, weil sie im SQL als Bezeichner landen).
+**Kept simple on purpose:** Perl only reads `DatabaseDSN`, `Database`, `DatabaseUser` and `DatabasePw`
+from `Kernel::Config` in the web container (`BACKUPCTL_OTOBO_DB_SETTINGS`). Bash does the checks
+(`backupctl::otobo::db_settings`: only `DBI:mysql`/`DBI:MariaDB`, no `{…}` password, database and user
+name only `[A-Za-z0-9_]`, because they end up as identifiers in SQL).
 
-DB-Befehle laufen als root im DB-Container über `docker exec -i <db> sh -c '…'`. Das Skript im Container
-wählt `mariadb-dump`/`mysqldump` bzw. `mariadb`/`mysql` und setzt `MYSQL_PWD` aus
-`MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD` der Container-Umgebung. Das Root-Passwort verlässt den
-Container nie. Das Passwort des OTOBO-Users geht nur über stdin (SQL von `db_prepare_sql`).
+Database commands run as root in the database container via `docker exec -i <db> sh -c '…'`. The script
+in the container chooses `mariadb-dump`/`mysqldump` or `mariadb`/`mysql` and sets `MYSQL_PWD` from
+`MARIADB_ROOT_PASSWORD`/`MYSQL_ROOT_PASSWORD` of the container environment. The root password never
+leaves the container. The password of the OTOBO user only goes through stdin (SQL from `db_prepare_sql`).
 
-| | Befehl (als root, Standard-Optionen `--default-character-set=utf8mb4 --max-allowed-packet=1G`) | Datei im Snapshot |
+| | Command (as root, default options `--default-character-set=utf8mb4 --max-allowed-packet=1G`) | File in the snapshot |
 |---|---|---|
-| Dump | `mariadb-dump --single-transaction --no-tablespaces DB` | `/<profil>.sql` |
-| Vorbereiten | `mariadb` mit SQL aus `backupctl::otobo::db_prepare_sql` | |
+| Dump | `mariadb-dump --single-transaction --no-tablespaces DB` | `/<profile>.sql` |
+| Prepare | `mariadb` with SQL from `backupctl::otobo::db_prepare_sql` | |
 | Import | `mariadb DB` | |
 
 ## Roadmap
 
-### Phase 0: Basis aufräumen ✅
-- [x] Bekannte Bugs beheben
-- [x] `set -o nounset -o pipefail` (kein `errexit`, weil Fehler gesammelt werden). Steht im
-      Source-Guard am Ende, damit `source backupctl` die aufrufende Shell nicht verändert
-- [x] Globale Option `--config PATH` in `main` parsen, Default `/etc/backupctl/backupctl.yml` (`BACKUPCTL_CONFIG`)
-- [x] `backupctl::util::preflight`: Root-Check, `yq`/`restic` vorhanden, Config lesbar. Wird pro
-      Kommando **nach** dem Argument-Parsing aufgerufen, damit `--help` ohne root geht
-- [x] Einrückung auf 2 Spaces
+### Phase 0: Clean up the basics ✅
+- [x] Fix known bugs
+- [x] `set -o nounset -o pipefail` (no `errexit`, because errors are collected). Set in the source
+      guard at the end, so `source backupctl` doesn't change the calling shell
+- [x] Parse the global option `--config PATH` in `main`, default `/etc/backupctl.yml` (`BACKUPCTL_CONFIG`)
+- [x] `backupctl::util::preflight`: root check, `yq`/`restic` installed, config readable. Called per
+      command **after** parsing the arguments, so `--help` works without root
+- [x] Indentation 2 spaces
 
-### Phase 1: Config-Schicht ✅
-- [x] `backupctl::config::load`: gültiges YAML, `storage`/`credentials` vollständig, mindestens ein
-      Profil, globale `retention` gültig. Sammelt alle Fehler, dann `return 1`
-- [x] `backupctl::config::profiles`: Profilnamen auf stdout
-- [x] `backupctl::config::get PATH [DEFAULT]`: Wert per Punkt-Pfad (`profiles.portal.container`).
-      Ohne DEFAULT ist der Wert Pflicht (fehlt/leer → Fehler), mit DEFAULT (auch `""`) optional
-- [x] `backupctl::config::validate_profile PROFILE`: Name, Existenz, Map, Typ, Pflichtfelder,
-      unbekannte Keys, `path` absolut
-- [x] `backupctl::config::retention_errors`: globale `retention`, erlaubte Keys (`BACKUPCTL_RETENTION_KEYS`), Werte positive Ganzzahlen
-- [x] `backupctl::restic::env`: `RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, AWS-Variablen exportieren
+### Phase 1: Config layer ✅
+- [x] `backupctl::config::load`: valid YAML, `storage`/`credentials` complete, at least one profile,
+      global `retention` valid. Collects all errors, then `return 1`
+- [x] `backupctl::config::profiles`: profile names on stdout
+- [x] `backupctl::config::get PATH [DEFAULT]`: value by dot path (`profiles.portal.container`).
+      Without DEFAULT the value is required (missing/empty → error), with DEFAULT (also `""`) optional
+- [x] `backupctl::config::validate_profile PROFILE`: name, existence, map, type, required fields,
+      unknown keys, `path` absolute
+- [x] `backupctl::config::retention_errors`: global `retention`, allowed keys (`BACKUPCTL_RETENTION_KEYS`), values positive integers
+- [x] `backupctl::restic::env`: export `RESTIC_REPOSITORY`, `RESTIC_PASSWORD` and the AWS variables
 
-### Phase 2: Lesende Kommandos ✅
-- [x] `profiles`: Tabelle NAME/TYPE/TARGET aus einem `yq`-Aufruf, mit `printf` formatiert (kein `column`)
-- [x] `snapshots PROFILE`: Profil muss **nicht** in der Config stehen (Snapshots gelöschter Profile
-      bleiben abrufbar), nur der Name wird geprüft (`backupctl::config::check_profile_name`)
+### Phase 2: Read-only commands ✅
+- [x] `profiles`: table NAME/TYPE/TARGET from one `yq` call, formatted with `printf` (no `column`)
+- [x] `snapshots PROFILE`: the profile does **not** have to be in the config (snapshots of removed
+      profiles can still be listed), only the name is checked (`backupctl::config::check_profile_name`)
 
 ### Phase 3: Backup ✅
-- [x] `backupctl::restic::init_repo`, `backupctl::backup::dir` (Exit-Code 3 = Fehler, Snapshot bleibt)
-- [x] DB per Pipe in `restic backup --stdin --json`, Snapshot-ID per Bash-Regex, Aufräumen bei Dump-Fehler
-- [x] Fehler sammeln, Zusammenfassung, `exit 1` bei mindestens einem Fehler
-- [x] `backupctl::util::lock`: `flock --nonblock` auf `/run/lock/backupctl.lock`
+- [x] `backupctl::restic::init_repo`, `backupctl::backup::dir` (exit code 3 = error, the snapshot is kept)
+- [x] Database through a pipe into `restic backup --stdin --json`, snapshot ID with a Bash regex, cleanup if the dump fails
+- [x] Collect errors, summary, `exit 1` if at least one failed
+- [x] `backupctl::util::lock`: `flock --nonblock` on `/run/lock/backupctl.lock`
 
 ### Phase 4: forget ✅
-- [x] `backupctl::config::retention_options`, `--keep N`, ohne Policy Fehler
-- [x] Profile müssen nicht in der Config stehen, `--all` nur Config-Profile
-- [x] `--group-by host,tags` (inzwischen `--group-by ''`), `restic prune` einmal am Ende, `--dry-run`
+- [x] `backupctl::config::retention_options`, `--keep N`, error without a policy
+- [x] Profiles don't have to be in the config, `--all` only config profiles
+- [x] `--group-by host,tags` (now `--group-by ''`), `restic prune` once at the end, `--dry-run`
 
 ### Phase 5: restore ✅
-- [x] `backupctl::restic::find_snapshot`: prüft den Tag selbst (restic ignoriert ihn bei IDs)
-- [x] `dir`: Originalpfad mit Bestätigung bzw. `--target DIR`
-- [x] DB: Dump nach `--target` (`umask 077`) oder `--apply` (wird in Phase 7 ersetzt)
+- [x] `backupctl::restic::find_snapshot`: checks the tag itself (restic ignores it for IDs)
+- [x] `dir`: original path with confirmation or `--target DIR`
+- [x] Database: dump into `--target` (`umask 077`) or `--apply` (replaced in phase 7)
 
 ### Phase 6: prune ✅
-- [x] Alle Snapshots des Repos nach y/N-Bestätigung entfernen, danach `restic prune`
+- [x] Remove all snapshots of the repository after a y/N confirmation, then `restic prune`
 
-### Phase 7: Profiltyp `otobo` statt `postgres`/`mariadb` ✅ (lokal mit Fake-OTOBO getestet, echter Test steht aus)
-- [x] Typ `otobo` mit Pflichtfeld `container`, Typen `postgres`/`mariadb` entfernt,
-      reservierte Profilnamen `files`, `database`, `run-…`. (Die zwischenzeitliche native Variante
-      mit `runtime`/`home`/`runuser` wurde wieder entfernt, nur Docker wird unterstützt)
+### Phase 7: Profile type `otobo` instead of `postgres`/`mariadb` ✅ (tested locally with a fake OTOBO, real test pending)
+- [x] Type `otobo` with the required field `container`, types `postgres`/`mariadb` removed,
+      reserved profile names `files`, `database`, `run-…`. (The interim native variant with
+      `runtime`/`home`/`runuser` was removed again, only Docker is supported)
 - [x] `backupctl::otobo::runner`: `docker exec -i --user otobo --workdir /opt/otobo <container>`
-- [x] `backupctl::otobo::db_container`, `db_root_command`, `db_prepare_sql`: DB-Zugriff als root im DB-Container,
-      DB und User vor dem Import anlegen/angleichen (SQL mit Passwort über stdin, nie in einer Befehlszeile)
-- [x] `backupctl::otobo::host_home`: Docker über `docker inspect` (Mount `/opt/otobo`), prüft `Kernel/Config.pm` und `var`
-- [x] `BACKUPCTL_OTOBO_DB_SETTINGS` + `backupctl::otobo::db_settings`: Perl liest nur die 4 DB-Werte (`DatabaseHost` entfällt, weil root im DB-Container arbeitet),
-      Bash prüft (nur `DBI:mysql`/`DBI:MariaDB`, kein `{…}`-Passwort) und startet `mysqldump`/`mysql`.
-      Ursprünglich war das ein ~95-Zeilen-Perl-Helper mit Postgres, Passwort-Entschlüsselung und
-      Port-Parsing, auf Wunsch des Users als Overengineering zurückgebaut
-- [x] `backupctl::restic::backup_stdin` und `backupctl::restic::backup_files` (generisch, geben die
-      Snapshot-ID aus). `backup_files` fängt auch stderr ab und meldet unlesbare Dateien lesbar
-- [x] `backupctl::backup::otobo`: Lauf-Tag `run-<UTC>`, erst DB, dann Dateien, Teilfehler verwerfen den Lauf,
-      Exit-Code 3 behält ihn
-- [x] `BACKUPCTL_JQ_RUNS`: gruppiert Snapshots zu Läufen (für `snapshots`, `find_run`)
-- [x] `snapshots`: Lauf-Tabelle, wenn die Snapshots Lauf-Tags haben (auch für gelöschte Profile)
-- [x] `backupctl::forget::runs`: Entscheidung über `forget --dry-run --json` auf den DB-Snapshots,
-      entfernt alle Snapshots verworfener Läufe und verwaiste Datei-Snapshots ohne DB-Teil
-- [x] `backupctl::restic::find_run` und `backupctl::restore::otobo`: `latest`, Lauf-Tag oder ID-Präfix eines Teils;
-      Dateien per `restic restore <id>:<altes Home> --target <aktuelles Home>`, dann DB, dann
-      `Maint::Config::Rebuild` und `Maint::Cache::Delete`. `--files-only`, `--database-only`, `--target DIR`
-- [x] `--apply` entfällt (bei `otobo` ist Einspielen der Standard, `--target` nur ablegen)
-- [x] `BACKUPCTL_OTOBO_ARTICLE_DIR` + `backupctl::otobo::article_dir`: Artikel außerhalb von `var/`
-      (siehe Architektur). `find_run` gibt als 6. Zeile den Artikel-Pfad im Snapshot aus (`-` = keiner),
-      `--target` legt ihn unter `DIR/ArticleDataDir` ab
+- [x] `backupctl::otobo::db_container`, `db_root_command`, `db_prepare_sql`: database access as root in
+      the database container, create/align database and user before the import (SQL with the password
+      through stdin, never on a command line)
+- [x] `backupctl::otobo::host_home`: Docker via `docker inspect` (mount `/opt/otobo`), checks `Kernel/Config.pm` and `var`
+- [x] `BACKUPCTL_OTOBO_DB_SETTINGS` + `backupctl::otobo::db_settings`: Perl only reads the 4 database
+      values (`DatabaseHost` is not needed, because root works in the database container), Bash checks
+      them (only `DBI:mysql`/`DBI:MariaDB`, no `{…}` password) and starts `mysqldump`/`mysql`.
+      Originally this was a ~95 line Perl helper with Postgres, password decryption and port parsing,
+      reduced at the request of the user as overengineering
+- [x] `backupctl::restic::backup_stdin` and `backupctl::restic::backup_files` (generic, print the
+      snapshot ID). `backup_files` also captures stderr and reports unreadable files readably
+- [x] `backupctl::backup::otobo`: run tag `run-<UTC>`, database first, then files, partial failures
+      discard the run, exit code 3 keeps it
+- [x] `BACKUPCTL_JQ_RUNS`: groups snapshots into runs (for `snapshots`, `find_run`)
+- [x] `snapshots`: run table if the snapshots have run tags (also for removed profiles)
+- [x] `backupctl::forget::runs`: decision via `forget --dry-run --json` on the database snapshots,
+      removes all snapshots of discarded runs and orphaned file snapshots without a database part
+- [x] `backupctl::restic::find_run` and `backupctl::restore::otobo`: `latest`, run tag or ID prefix of
+      one part; files via `restic restore <id>:<old home> --target <current home>`, then the database,
+      then `Maint::Config::Rebuild` and `Maint::Cache::Delete`. `--files-only`, `--database-only`, `--target DIR`
+- [x] `--apply` dropped (for `otobo` restoring is the default, `--target` only writes to a directory)
+- [x] `BACKUPCTL_OTOBO_ARTICLE_DIR` + `backupctl::otobo::article_dir`: articles outside of `var/`
+      (see architecture). `find_run` prints the article path in the snapshot as 6th line (`-` = none),
+      `--target` writes it to `DIR/ArticleDataDir`
 
-Getestet mit einer Fake-Installation (echte `Kernel/Config.pm` als Perl-Modul, Fake-Clients im
-`PATH`, Runner und `docker` durch Funktionen ersetzt): DB-Einstellungen (MySQL, Postgres/verschlüsseltes Passwort/
-kaputte `Config.pm` abgelehnt), Backup, Lauf-Tabelle, Restore (`latest`, Lauf, ID-Präfix, fremde ID, `--target`,
-`--files-only`, `--database-only`, Umzug in anderes Home), Dump-Fehler, Datei-Fehler, Exit-Code 3,
-verwaister Snapshot, `forget` auf Lauf-Ebene, Config-Prüfung. **Nicht getestet:** echtes `docker exec`,
-echte DB-Clients, echtes S3.
+Tested with a fake installation (real `Kernel/Config.pm` as Perl module, fake clients in the `PATH`,
+runner and `docker` replaced by functions): database settings (MySQL; Postgres/encrypted password/broken
+`Config.pm` rejected), backup, run table, restore (`latest`, run, ID prefix, foreign ID, `--target`,
+`--files-only`, `--database-only`, move into another home), dump failure, files failure, exit code 3,
+orphaned snapshot, `forget` on run level, config validation. **Not tested:** real `docker exec`, real
+database clients, real S3.
 
-### Phase 8: Betrieb ✅
-- [x] `systemd/backupctl.service` (oneshot: `backup --all`, dann `forget --all`; `forget` läuft nur,
-      wenn alle Backups klappten; `RESTIC_CACHE_DIR` über `CacheDirectory`, `Nice`/`IOSchedulingClass=idle`)
+### Phase 8: Operation ✅
+- [x] `systemd/backupctl.service` (oneshot: `backup --all`, then `forget --all`; `forget` only runs if
+      all backups succeeded; `RESTIC_CACHE_DIR` via `CacheDirectory`, `Nice`/`IOSchedulingClass=idle`)
 - [x] `systemd/backupctl.timer` (02:00, `RandomizedDelaySec=1h`, `Persistent=true`)
-- [x] README (Englisch, für Admins): Installation, Config, Profile, Kommandos, Timer, Restore-Anleitung
-- [x] Beispiel-Config an das finale Schema angepasst
+- [x] README (English, for admins): installation, config, profiles, commands, timer, restore guide
+- [x] Example config adapted to the final schema
 
-### Phase 9: Monitoring über node_exporter ✅ (lokal getestet, echter Host steht aus)
-- [x] `backup --metrics`, in `systemd/backupctl.service` gesetzt
-- [x] `backupctl::metrics::load`/`set`/`print`/`write`/`abort` (Zustand aus der eigenen `.prom`-Datei, nur Config-Profile)
-- [x] EXIT-Trap während der Vorbereitung: alle Profile `success=0`, danach `trap - EXIT`
-- [x] README: Abschnitt Monitoring mit Beispiel-Alarmregeln
-- [x] Verzeichnis über `monitoring.metrics_dir` statt fest `/var/lib/node_exporter`, ohne den Key
-      keine Metriken (Hinweis auf stderr). `--metrics` bleibt nötig. `config::load` prüft `monitoring`
-      (Map, nur `metrics_dir`, absoluter Pfad)
+### Phase 9: Monitoring via node_exporter ✅ (tested locally, real host pending)
+- [x] `backup --metrics`, set in `systemd/backupctl.service`
+- [x] `backupctl::metrics::load`/`set`/`print`/`write`/`abort` (state from its own `.prom` file, only config profiles)
+- [x] EXIT trap during the preparation: all profiles `success=0`, then `trap - EXIT`
+- [x] README: section Monitoring with example alert rules
+- [x] Directory via `monitoring.metrics_dir` instead of a fixed `/var/lib/node_exporter`, without the
+      key no metrics (notice on stderr). `--metrics` is still needed. `config::load` checks `monitoring`
+      (map, only `metrics_dir`, absolute path)
 
-Getestet in `ubuntu:24.04` mit lokalem Repo: Teilfehler, Erholung, einzelnes Profil (andere bleiben unverändert),
-ohne `--metrics` (Datei unberührt), Repo nicht erreichbar und Lock belegt (alle `success=0`, `last_success` bleibt),
-gelöschtes Profil verschwindet, kaputte YAML (Datei unberührt, Hinweis), fehlendes Verzeichnis (Backup läuft, Hinweis).
-Datei von echtem `prometheus-node-exporter` ohne Fehler gelesen. **Nicht getestet:** Alarmregeln in Prometheus.
+Tested in `ubuntu:24.04` with a local repository: partial failure, recovery, single profile (others stay
+unchanged), without `--metrics` (file untouched), repository not reachable and lock taken (all
+`success=0`, `last_success` kept), removed profile disappears, broken YAML (file untouched, notice),
+missing directory (backup runs, notice). File read by a real `prometheus-node-exporter` without errors.
+**Not tested:** alert rules in Prometheus.
 
-### Host-Logik entfernt ✅
-- [x] `storage.host`, `BACKUPCTL_HOST` und alle `--host` entfernt (Bucket = Server), Filter in
-      `find_snapshot` nur noch nach Tag, `forget` mit `--group-by ''`, `prune` löscht alles im Repo
+### Host logic removed ✅
+- [x] `storage.host`, `BACKUPCTL_HOST` and all `--host` removed (bucket = server), `find_snapshot`
+      only filters by tag, `forget` with `--group-by ''`, `prune` removes everything in the repository
 
-### Leerer S3-Login ✅
-- [x] Beide S3-Credentials leer → Kommandos mit Repo-Zugriff überspringen mit Hinweis und `exit 0`, keine Metriken
+### Empty S3 login ✅
+- [x] Both S3 credentials empty → commands accessing the repository skip with a notice and `exit 0`, no metrics
 
-### Repo im Unterordner `backupctl` ✅
-- [x] `restic::env`: `s3:<endpoint>/<bucket>/backupctl`. Bestehende Repos im Bucket-Root müssen verschoben werden
-      (Objekte nach `backupctl/` kopieren, restic-Repos sind nicht an ihren Pfad gebunden)
+### Repository in the folder `backupctl` ✅
+- [x] `restic::env`: `s3:<endpoint>/<bucket>/backupctl`. Existing repositories in the bucket root must be
+      moved (copy the objects to `backupctl/`, restic repositories are not bound to their path)
 
-## Bekannte Probleme im aktuellen Code
+## Known issues in the current code
 
-- Jeder `yq`-Aufruf kostet ~0,1 s (Python), `load` dauert ~1 s, `validate_profile` ~0,6 s.
-  Unkritisch, aber keine `yq`-Aufrufe in engen Schleifen einbauen.
-- Bei Fehlern in den Argumenten wird die komplette Usage ausgegeben. Bei `restore` ist die recht lang.
-- Das Skript hat ~2.050 Zeilen. Falls es weiter wächst: Hilfetexte in eigene
-  Dateien auslagern (dann Installation mehrerer Dateien nötig).
-- restic wählt beim `dir`-Backup ggf. einen Datei-Snapshot eines `otobo`-Profils als Parent (gleicher
-  System-Hostname, überlappende Pfade). Nur Performance, kein Datenproblem.
+- Every `yq` call costs ~0.1 s (Python), `load` takes ~1 s, `validate_profile` ~0.6 s.
+  Not critical, but don't add `yq` calls to tight loops.
+- On argument errors the complete usage is printed. For `restore` it is quite long.
+- The script has ~2,100 lines. If it keeps growing: move the help texts into separate files (then
+  installing several files is needed).
+- For a `dir` backup restic may choose a files snapshot of an `otobo` profile as parent (same system
+  host name, overlapping paths). Only a performance issue, not a data problem.
 
-## Testen ohne root
+## Testing without root
 
-Der Root-Check lässt sich beim Testen per `source` überschreiben:
+The root check can be overridden with `source` for testing:
 
 ```bash
 bash -c 'source ./backupctl; backupctl::util::preflight() { :; }; BACKUPCTL_CONFIG=backupctl.yml; backupctl::cmd::backup --all'
 ```
 
-Für restic-Kommandos zusätzlich `backupctl::restic::env` durch ein lokales Repo ersetzen:
+For restic commands also replace `backupctl::restic::env` with a local repository:
 
 ```bash
 export RESTIC_PASSWORD=x; restic init -r /dev/shm/bc-repo
@@ -296,20 +300,25 @@ bash -c 'source ./backupctl; backupctl::util::preflight() { :; }; BACKUPCTL_CONF
   backupctl::cmd::snapshots compose'
 ```
 
-Die `cmd`-Funktionen beenden mit `exit`, deshalb pro Testfall ein eigenes `bash -c`.
-`BACKUPCTL_LOCK` beim Testen auf einen Pfad unter `/dev/shm` setzen. OTOBO-Befehle (Runner, Dump,
-Import) für lokale Tests durch Funktionen ersetzen, die z. B. `sh -c 'echo dump'` ausgeben.
+The `cmd` functions end with `exit`, so use a separate `bash -c` per test case. Set `BACKUPCTL_LOCK`
+to a path below `/dev/shm` for testing. For local tests replace OTOBO commands (runner, dump, import)
+with functions that print e.g. `sh -c 'echo dump'`.
 
-## Offene Punkte (auf einem echten System prüfen)
+macOS ships Bash 3.2, which can't parse the script (`[[ -v "arr[key]" ]]`). Test in a container
+instead, e.g. `docker run --rm -v "$PWD/backupctl:/src/backupctl:ro" ubuntu:24.04` with
+`apt install yq restic`.
 
-- Lädt `Kernel::Config` per `perl -I. -IKernel/cpan-lib` im Container ohne Fehler?
-- Steht im Docker-Setup das DB-Passwort in `Config.pm` oder kommt es aus der Umgebung?
-- Gibt es im Web-Image den User `otobo` für `docker exec --user otobo`?
-- Restore als root: Stimmen Owner und Rechte der wiederhergestellten Dateien im Docker-Volume (UID 1000)?
-- Liefert `Kernel::Config->Get("Ticket::Article::Backend::MIMEBase::ArticleDataDir")` den SysConfig-Wert
-  (aus `ZZZAAuto.pm`)? Löst OTOBO `<OTOBO_CONFIG_Home>` selbst auf? (backupctl ersetzt es sicherheitshalber selbst)
+## Open points (check on a real system)
 
-Prüfbefehle für Docker:
+- Does `Kernel::Config` load with `perl -I. -IKernel/cpan-lib` in the container without errors?
+- Is the database password in `Config.pm` in the Docker setup, or does it come from the environment?
+- Does the web image have the user `otobo` for `docker exec --user otobo`?
+- Restore as root: are owner and permissions of the restored files in the Docker volume correct (UID 1000)?
+- Does `Kernel::Config->Get("Ticket::Article::Backend::MIMEBase::ArticleDataDir")` return the SysConfig
+  value (from `ZZZAAuto.pm`)? Does OTOBO resolve `<OTOBO_CONFIG_Home>` itself? (backupctl replaces it
+  itself to be safe)
+
+Check commands for Docker:
 
 ```bash
 docker exec otobo-web-1 sh -c 'command -v perl'

@@ -17,20 +17,29 @@ apt install -y yq restic
 
 ## Installation
 
+Clone the repository and change into it:
+
+```bash
+git clone https://github.com/RotherOSS/backupctl.git
+cd backupctl
+```
+
+Install the script, the example configuration and the systemd units:
+
 ```bash
 install -m 755 backupctl /usr/local/sbin/backupctl
-
-install -d -m 700 /etc/backupctl
-install -m 600 backupctl.yml /etc/backupctl/backupctl.yml   # then edit it
+install -m 600 backupctl.yml /etc/backupctl.yml   # then edit it, see below
 
 install -m 644 systemd/backupctl.service systemd/backupctl.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now backupctl.timer
 ```
 
+Only copy `backupctl.yml` on the first installation, `install` overwrites an existing configuration.
+
 ## Configuration
 
-The configuration is read from `/etc/backupctl/backupctl.yml`, another file can be given with
+The configuration is read from `/etc/backupctl.yml`, another file can be given with
 `backupctl --config PATH <command>`. See [backupctl.yml](backupctl.yml) for a commented example.
 
 | Setting | Description |
