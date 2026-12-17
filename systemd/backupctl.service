@@ -10,6 +10,9 @@ Type=oneshot
 # lead to fewer restorable versions
 ExecStart=/usr/local/sbin/backupctl backup --all --metrics
 ExecStart=/usr/local/sbin/backupctl forget --all
+# A oneshot service has no time limit by default. A hanging run would block all following
+# runs, so it is stopped and marked failed. Below 24 h, so the next night runs again
+TimeoutStartSec=20h
 # System services have no HOME, restic needs a cache directory to work efficiently
 CacheDirectory=backupctl
 Environment=RESTIC_CACHE_DIR=/var/cache/backupctl

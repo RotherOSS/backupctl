@@ -15,7 +15,8 @@ them up.
 
 ## Environment
 
-- Ubuntu 24.04 or later, Bash 5.2, restic 0.16.4, Docker
+- Ubuntu 24.04 or later, Bash 5.2, restic **from apt** (0.16.4 on Ubuntu 24.04, 0.18.1 on newer
+  hosts, both have to work, so only features of 0.16), Docker
 - **Only rolled out on new hosts with Docker Compose V2** (container names with hyphens, e.g.
   `otobo-web-1`). Old systems with `docker-compose` v1 (`otobo_web_1`) are not a target
 - **Only OTOBO in Docker, no native installations.** The native variant (`runtime: native`,
@@ -26,6 +27,9 @@ them up.
     `yq -r --arg p "${profile}" '.profiles[$p].type' "${BACKUPCTL_CONFIG}"`
   - `-e` returns exit code 1 for `null`/`false` (required fields, `has()`)
   - Can't read JSON Lines (several JSON objects in a row)
+- restic 0.17+ retries failed backend requests with exponential backoff for minutes, **also
+  for a wrong S3 login** (`SignatureDoesNotMatch`, unknown access key). 0.16 fails immediately.
+  Exit codes from 0.17: 10 = repository doesn't exist, 12 = wrong password (0.16: always 1)
 - restic 0.16:
   - no `--stdin-from-command` (only from 0.17), dumps are passed through a pipe, hence `set -o pipefail`
   - streamed data (`--stdin`) and files can **not** end up in the same snapshot
@@ -71,6 +75,8 @@ them up.
 | Dir restore | Without `--target` **overwrite** the original path (additional files are kept). Confirmation first, `-y` skips it |
 | Confirmation | `backupctl::util::confirm`: without a terminal and without `-y` always abort |
 | Schedule | systemd timer in the repository: `backup --all --metrics`, then `forget --all` |
+| Timeouts | **Only the first repository access is limited** (`backupctl::restic::check_repo`: `timeout --foreground 30 restic cat config`, `BACKUPCTL_CONNECT_TIMEOUT`, fixed, decision of the user). On timeout the last `… returned error, retrying after …` line of restic is shown as the cause. Everything after the check runs without a limit, so restic's retries cover short outages during long backups. As a safety net `TimeoutStartSec=20h` in the systemd unit |
+| Missing repository | `check_repo` returns 2. Only `backup` creates it (`init_repo`, never on other errors like a wrong password), all other commands exit 1 via `require_repo` (decision of the user) |
 | Monitoring | **Only per profile, only with `backup --metrics`** (only set in the systemd unit, interactive runs write nothing). File `backupctl.prom` in the directory `monitoring.metrics_dir` (optional, no default; without it `--metrics` writes nothing and prints a notice, decision of the user). `metrics::load` reads the key itself, because it also runs in the EXIT trap before `config::load` (`BACKUPCTL_METRICS_DIR`). Metrics: `backupctl_backup_success`, `_last_success_timestamp_seconds` (0 = never), `_last_run_timestamp_seconds`, `_duration_seconds`, label `profile`. The file is the state at the same time: read the old values, write only profiles of the config (removed ones disappear with the next run). Write atomically after **every** profile (temporary file without `.prom`, `mv`). If the preparation fails (preflight, lock, config, `restic::env`, `init_repo`), an EXIT trap sets **all** config profiles to `success=0` (decision of the user). Write errors/missing directory: only a warning, the backup is not affected. The run/command level is monitored by the systemd collector of node_exporter (`node_systemd_unit_state`) |
 
 ### Profile type `otobo` (phase 7)
@@ -273,6 +279,15 @@ missing directory (backup runs, notice). File read by a real `prometheus-node-ex
 - [x] `restic::env`: `s3:<endpoint>/<bucket>/backupctl`. Existing repositories in the bucket root must be
       moved (copy the objects to `backupctl/`, restic repositories are not bound to their path)
 
+
+### Timeout for the repository access ✅
+- [x] `backupctl::restic::check_repo` (30 s, last restic error as cause), `require_repo` in `snapshots`,
+      `restore`, `forget`, `prune`, `init_repo` only initializes a missing repository
+- [x] `TimeoutStartSec=20h` in `systemd/backupctl.service`
+
+Tested with restic 0.16.4 and 0.18.1: wrong S3 secret (0.16 immediately, 0.18 after 30 s with the
+cause, metrics `success=0`), missing repository (all commands exit 1, `backup` initializes), wrong
+password (no `init`), normal run, Ctrl+C during the check.
 ## Known issues in the current code
 
 - Every `yq` call costs ~0.1 s (Python), `load` takes ~1 s, `validate_profile` ~0.6 s.

@@ -5,6 +5,8 @@
 
 BACKUPCTL_CONFIG="/etc/backupctl.yml"
 BACKUPCTL_LOCK="/run/lock/backupctl.lock"
+# Seconds the first access to the repository may take (see backupctl::restic::check_repo)
+BACKUPCTL_CONNECT_TIMEOUT=30
 # 0 if the S3 login is empty, so the server isn't set up for backups yet. Set by backupctl::config::load
 BACKUPCTL_S3_CONFIGURED=1
 
@@ -611,13 +613,79 @@ function backupctl::restic::env {
   export RESTIC_PASSWORD AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 }
 
-# Initializes the restic repository if it doesn't exist yet.
-function backupctl::restic::init_repo {
-  # 'restic init' refuses to overwrite an existing repository, so a failing check
-  # caused by network or password problems can't destroy anything
-  if restic cat config >/dev/null 2>&1; then
+#######################################
+# Checks that the repository can be opened, within BACKUPCTL_CONNECT_TIMEOUT seconds.
+# restic from 0.17 retries failed requests for minutes, even with wrong credentials, so
+# without a limit a wrong setting looks like a hang. Later commands run without a limit,
+# so a short outage during a long backup doesn't abort it.
+# Outputs:
+#   Writes errors to stderr, nothing if the repository doesn't exist
+# Returns:
+#   0 if the repository can be opened, 2 if it doesn't exist, 1 on other errors
+#######################################
+function backupctl::restic::check_repo {
+  local output
+  local status
+  local cause
+
+  # --foreground, so Ctrl+C still reaches restic
+  output="$(timeout --foreground --kill-after=10 "${BACKUPCTL_CONNECT_TIMEOUT}" \
+    restic cat config 2>&1 >/dev/null)"
+  status=$?
+
+  if [[ "${status}" -eq 0 ]]; then
     return 0
   fi
+
+  # restic from 0.17 exits with 10, 0.16 only prints the error of the missing config file
+  if [[ "${status}" -eq 10 ]] \
+    || grep -q -E 'unable to open config file: .*(key does not exist|no such file or directory)' <<< "${output}"; then
+    return 2
+  fi
+
+  # 124: timed out, 137: killed after ignoring the timeout
+  if [[ "${status}" -eq 124 || "${status}" -eq 137 ]]; then
+    echo "Repository ${RESTIC_REPOSITORY} not reachable within ${BACKUPCTL_CONNECT_TIMEOUT} seconds" >&2
+    # restic reports each failed attempt as '… returned error, retrying after 1.2s: <cause>'
+    cause="$(grep 'returned error, retrying' <<< "${output}" | tail -n 1)"
+    if [[ -n "${cause}" ]]; then
+      echo "Last error: ${cause#*retrying after *: }" >&2
+    fi
+    echo "Check storage.endpoint, storage.bucket and the S3 login in ${BACKUPCTL_CONFIG}" >&2
+    return 1
+  fi
+
+  echo "Can't open repository ${RESTIC_REPOSITORY}:" >&2
+  echo "${output}" >&2
+  return 1
+}
+
+# Checks that the repository can be opened, a missing repository is an error.
+function backupctl::restic::require_repo {
+  backupctl::restic::check_repo
+  case "$?" in
+    0)
+      return 0
+      ;;
+    2)
+      echo "No repository found at ${RESTIC_REPOSITORY}, it is created by the first backup" >&2
+      ;;
+  esac
+  return 1
+}
+
+# Initializes the restic repository if it doesn't exist yet.
+function backupctl::restic::init_repo {
+  backupctl::restic::check_repo
+  case "$?" in
+    0)
+      return 0
+      ;;
+    1)
+      # Only a missing repository is initialized, never one that just can't be opened
+      return 1
+      ;;
+  esac
 
   echo "Initializing repository ${RESTIC_REPOSITORY}"
   restic init
@@ -1658,6 +1726,7 @@ function backupctl::cmd::snapshots {
   backupctl::config::load || exit 1
   backupctl::config::s3_configured || exit 0
   backupctl::restic::env || exit 1
+  backupctl::restic::require_repo || exit 1
 
   json="$(backupctl::restic::snapshots_json "${profile}")" || exit 1
 
@@ -1874,6 +1943,7 @@ function backupctl::cmd::restore {
   backupctl::config::s3_configured || exit 0
   backupctl::restic::env || exit 1
   backupctl::config::validate_profile "${profile}" || exit 1
+  backupctl::restic::require_repo || exit 1
 
   type="$(backupctl::config::get "profiles.${profile}.type")"
 
@@ -1988,6 +2058,8 @@ function backupctl::cmd::forget {
     dry_run_option=(--dry-run)
   fi
 
+  backupctl::restic::require_repo || exit 1
+
   # Fill array with all profiles
   if [[ "${all}" -eq 1 ]]; then
     mapfile -t profiles < <(backupctl::config::profiles)
@@ -2069,6 +2141,7 @@ function backupctl::cmd::prune {
   backupctl::config::load || exit 1
   backupctl::config::s3_configured || exit 0
   backupctl::restic::env || exit 1
+  backupctl::restic::require_repo || exit 1
 
   if ! json="$(restic snapshots --json)"; then
     echo "Can't read snapshots from repository ${RESTIC_REPOSITORY}" >&2

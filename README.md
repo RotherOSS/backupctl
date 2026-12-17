@@ -99,10 +99,17 @@ Add a `dir` profile for the directory with `docker-compose.yml` and `.env`
 
 Run `backupctl <command> --help` for all options. All commands exit with 1 if something failed.
 
+Before accessing the repository, every command checks that it can be opened within 30 seconds.
+Newer restic versions retry failed requests for minutes, even with a wrong S3 login, so without
+this check a wrong `storage` setting or S3 login would look like a hang. The error is then shown
+together with the last error reported by restic. Only `backup` creates a missing repository, the
+other commands report it as an error.
+
 ## Scheduled backups
 
 The systemd timer runs `backup --all --metrics` and then `forget --all` every night between 02:00 and 03:00.
-Old versions are only removed if all backups succeeded.
+Old versions are only removed if all backups succeeded. A run that takes longer than 20 hours
+(`TimeoutStartSec`) is stopped and marked as failed, so a hanging run can't block the following nights.
 
 ```bash
 systemctl list-timers backupctl.timer      # next run
