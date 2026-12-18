@@ -135,10 +135,10 @@ All commands need root (check `EUID`) and load the config first.
 | Command | Behavior |
 |---|---|
 | `profiles` | Profiles with type and target (path or container) |
-| `snapshots PROFILE` | `dir`: snapshots as before. `otobo`: one entry per run (time, run, ID files, ID database) |
+| `snapshots PROFILE` | `dir`: table of restic (column `ID`). `otobo`: one entry per run, columns `TIME`, `ID` (run tag), `FILES`, `DATABASE` (IDs of both parts). The column `ID` is always what `restore` expects (decision of the user, no own table for `dir`) |
 | `backup PROFILE... \| --all [--metrics]` | Initialize the repository if needed, back up each profile, collect errors. `--metrics` writes the result of each profile for node_exporter |
 | `forget PROFILE... \| --all [--keep N] [--dry-run]` | Apply the retention policy (per run for `otobo`), then `prune` once |
-| `restore PROFILE [SNAPSHOT] [--target DIR] [--files-only] [--database-only] [-y]` | `SNAPSHOT`: ID of one of both parts, run tag or `latest` (default) |
+| `restore PROFILE [ID] [--target DIR] [--files-only] [--database-only] [-y]` | `ID`: as in the column `ID` of `snapshots` (for `otobo` the run tag), for `otobo` also the ID of one of both parts, or `latest` (default) |
 | `prune [-y]` | Remove all snapshots in the repository (`<bucket>/backupctl`) after confirmation. The rest of the bucket is kept |
 
 ## Determining the OTOBO environment (phase 7)

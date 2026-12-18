@@ -122,11 +122,11 @@ function backupctl::usage::restore {
     echo >&2
   fi
 
-  echo "Usage: backupctl restore [options] PROFILE [SNAPSHOT]"
+  echo "Usage: backupctl restore [options] PROFILE [ID]"
   echo
   echo "Description:"
   echo "  Restores a backup from a backup target."
-  echo "  If no SNAPSHOT is given, the latest backup is restored."
+  echo "  If no ID is given, the latest backup is restored."
   echo
   echo "  Directories are restored to their original location. Profiles of type"
   echo "  'otobo' restore the files into the current OTOBO home and import the"
@@ -135,7 +135,9 @@ function backupctl::usage::restore {
   echo
   echo "Arguments:"
   echo "  PROFILE      Name of the backup target to restore from"
-  echo "  SNAPSHOT     Snapshot ID or run (see 'backupctl snapshots')"
+  echo "  ID           ID of the backup as shown by 'backupctl snapshots', or 'latest'."
+  echo "               For 'otobo' profiles the ID of the files or database part"
+  echo "               selects its backup as well"
   echo
   echo "Options:"
   echo "  --target DIR       Only write the backup into DIR, nothing is overwritten or imported"
@@ -831,7 +833,7 @@ function backupctl::restic::find_snapshot {
     | .id, .paths[]' <<< "${json}")"
 
   if [[ -z "${result}" ]]; then
-    echo "No snapshot '${snapshot}' found for profile '${profile}'" >&2
+    echo "No backup '${snapshot}' found for profile '${profile}', see 'backupctl snapshots ${profile}'" >&2
     return 1
   fi
 
@@ -869,7 +871,7 @@ function backupctl::restic::find_run {
       ((.files.paths | map(select(startswith($home + "/") | not)) | .[0]) // "-")' <<< "${json}")"
 
   if [[ -z "${result}" ]]; then
-    echo "No complete backup run '${selector}' found for profile '${profile}'" >&2
+    echo "No complete backup '${selector}' found for profile '${profile}', see 'backupctl snapshots ${profile}'" >&2
     return 1
   fi
 
@@ -1736,7 +1738,7 @@ function backupctl::cmd::snapshots {
   fi
 
   if backupctl::restic::is_run_based "${json}"; then
-    printf "%-19s  %-20s  %-8s  %-8s\n" "TIME" "RUN" "FILES" "DATABASE"
+    printf "%-19s  %-20s  %-8s  %-8s\n" "TIME" "ID" "FILES" "DATABASE"
     yq -r "${BACKUPCTL_JQ_RUNS}"' | .[]
       | [(.time[0:19] | sub("T"; " ")), .run,
          ((.files.id // "-")[0:8]), ((.database.id // "-")[0:8])]
@@ -1868,13 +1870,13 @@ function backupctl::cmd::backup {
 #######################################
 # Restores a snapshot of a 'dir' profile or a backup run of an 'otobo' profile.
 # Arguments:
-#   PROFILE [SNAPSHOT], [--target DIR] [--files-only] [--database-only] [-y]
+#   PROFILE [ID], [--target DIR] [--files-only] [--database-only] [-y]
 # Returns:
 #   Exits with 1 if the restore failed or wasn't confirmed
 #######################################
 function backupctl::cmd::restore {
   local profile=""
-  local snapshot=""
+  local id=""
   local target=""
   local files_only=0
   local database_only=0
@@ -1916,8 +1918,8 @@ function backupctl::cmd::restore {
       *)
         if [[ -z "${profile}" ]]; then
           profile="${1}"
-        elif [[ -z "${snapshot}" ]]; then
-          snapshot="${1}"
+        elif [[ -z "${id}" ]]; then
+          id="${1}"
         else
           backupctl::usage::restore "Too many arguments: ${1}"
           exit 1
@@ -1955,7 +1957,7 @@ function backupctl::cmd::restore {
       fi
 
       # First line is the full ID, the following lines are the paths in the snapshot
-      mapfile -t found < <(backupctl::restic::find_snapshot "${profile}" "${snapshot:-latest}")
+      mapfile -t found < <(backupctl::restic::find_snapshot "${profile}" "${id:-latest}")
       if [[ "${#found[@]}" -lt 2 ]]; then
         exit 1
       fi
@@ -1964,7 +1966,7 @@ function backupctl::cmd::restore {
       backupctl::restore::dir "${found[0]}" "${target}" "${assume_yes}" "${found[@]:1}" || exit 1
       ;;
     otobo)
-      backupctl::restore::otobo "${profile}" "${snapshot:-latest}" "${target}" \
+      backupctl::restore::otobo "${profile}" "${id:-latest}" "${target}" \
         "$(( ! database_only ))" "$(( ! files_only ))" "${assume_yes}" || exit 1
       ;;
   esac

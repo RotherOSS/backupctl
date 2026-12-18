@@ -94,7 +94,7 @@ Add a `dir` profile for the directory with `docker-compose.yml` and `.env`
 | `backupctl backup PROFILE... \| --all` | Create backups |
 | `backupctl snapshots PROFILE` | List the backups of a profile, for `otobo` one line per run |
 | `backupctl forget PROFILE... \| --all [--keep N] [--dry-run]` | Remove old backups according to `retention`, or keep the last N |
-| `backupctl restore PROFILE [SNAPSHOT] [options]` | Restore a backup, see below |
+| `backupctl restore PROFILE [ID] [options]` | Restore a backup, see below |
 | `backupctl prune [-y]` | Remove **all** backups of this server |
 
 Run `backupctl <command> --help` for all options. All commands exit with 1 if something failed.
@@ -157,8 +157,8 @@ purpose, remove `backupctl.prom` from the metrics directory as well.
 
 ## Restore
 
-Without `SNAPSHOT` the latest backup is restored. `SNAPSHOT` can be a snapshot ID or, for `otobo`
-profiles, a run (`run-…`) as shown by `backupctl snapshots`. Restoring asks for confirmation,
+Without `ID` the latest backup is restored. Otherwise pass the `ID` shown by `backupctl snapshots`
+(for `otobo` profiles `run-…`, the ID of the files or database part works as well). Restoring asks for confirmation,
 `-y` skips it. Without a terminal and without `-y` it always aborts.
 
 Existing files and tables are overwritten, files and tables that are not part of the backup are kept.
