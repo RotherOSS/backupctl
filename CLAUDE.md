@@ -61,7 +61,7 @@ them up.
 |---|---|
 | Profile types | **`otobo` and `dir`**. The types `postgres`/`mariadb` were dropped (phase 7) |
 | Repository layout | **One bucket per host**, the restic repository is in the fixed folder `backupctl`: `s3:<endpoint>/<bucket>/backupctl` (decision of the user, not configurable). So the bucket can hold data of other tools as well. Other tools must never back up into this repository, though (`forget --group-by ''` and `prune` assume that all snapshots belong to backupctl). History: first `<bucket>/<host>`, then directly in the bucket (the host name in the path was the problem), now a fixed name. Snapshots only with `--tag <profile>` |
-| Host | **No host logic** (decision of the user): the bucket always belongs to exactly one server, so no `--host`, no `storage.host`, no `BACKUPCTL_HOST`. restic still stores the system host name in each snapshot, backupctl never evaluates it. `forget` groups with `--group-by ''`, so a changed host name doesn't split the versions. Two servers must never back up into the same bucket |
+| Host | **No host logic** (decision of the user): the bucket always belongs to exactly one server, so no `--host`, no `storage.host`, no `BACKUPCTL_HOST`. restic still stores the system host name in each snapshot, backupctl never evaluates it. `forget` groups with `--group-by ''`, so a changed host name doesn't split the versions. Two servers must never back up into the same bucket. **Detection** (decision of the user): only with `backup --metrics`, after the backup loop, one `restic snapshots --json` for the whole repository and one `yq`: per profile the number of other `hostname` values (the FQDN on all hosts) with snapshots **newer than the oldest snapshot of this host** → `backupctl_backup_foreign_hosts{profile}` plus a notice. So moving to a new server or renaming it doesn't alert. Times are compared in seconds (`epoch` in `BACKUPCTL_JQ_DEFS`), restic stores them with the time zone of each host. Check failed → warning, old values kept (also in the EXIT trap). In addition `backupctl_repository_info{repository} 1`, Prometheus adds `instance` (no `hostname` label, it would be redundant), alert `count by (repository) (…) > 1`. The `hostname` field is only read, never used for filtering or grouping |
 | S3 region | None, not needed |
 | Profile names | Only `[A-Za-z0-9_-]`, because they are used as restic tags and in dot separated config paths |
 | Config validation | Unknown keys in profiles, in `retention` and in `monitoring` are errors (typos show up immediately). Global errors abort, an invalid profile is only skipped |
@@ -76,8 +76,9 @@ them up.
 | Confirmation | `backupctl::util::confirm`: without a terminal and without `-y` always abort |
 | Schedule | systemd timer in the repository: `backup --all --metrics`, then `forget --all` |
 | Timeouts | **Only the first repository access is limited** (`backupctl::restic::check_repo`: `timeout --foreground 30 restic cat config`, `BACKUPCTL_CONNECT_TIMEOUT`, fixed, decision of the user). On timeout the last `… returned error, retrying after …` line of restic is shown as the cause. Everything after the check runs without a limit, so restic's retries cover short outages during long backups. As a safety net `TimeoutStartSec=20h` in the systemd unit |
+| Counting | **Messages of backupctl count backups, not restic snapshots** (decision of the user): an `otobo` backup is one run (two snapshots), a `dir` backup one snapshot. `forget` lists removed runs, runs without database part as `(incomplete)`. `prune` counts per profile (unique `run-…` tags plus snapshots without one); the profile is the tag that is neither `files`, `database` nor `run-…`, **not** `tags[0]` (restic keeps the order, but that isn't guaranteed). Output of restic itself (`restic prune`, `forget` table for `dir`) stays unchanged on purpose, `restic forget <IDs>` in `prune` runs with `--quiet` |
 | Missing repository | `check_repo` returns 2. Only `backup` creates it (`init_repo`, never on other errors like a wrong password), all other commands exit 1 via `require_repo` (decision of the user) |
-| Monitoring | **Only per profile, only with `backup --metrics`** (only set in the systemd unit, interactive runs write nothing). File `backupctl.prom` in the directory `monitoring.metrics_dir` (optional, no default; without it `--metrics` writes nothing and prints a notice, decision of the user). `metrics::load` reads the key itself, because it also runs in the EXIT trap before `config::load` (`BACKUPCTL_METRICS_DIR`). Metrics: `backupctl_backup_success`, `_last_success_timestamp_seconds` (0 = never), `_last_run_timestamp_seconds`, `_duration_seconds`, label `profile`. The file is the state at the same time: read the old values, write only profiles of the config (removed ones disappear with the next run). Write atomically after **every** profile (temporary file without `.prom`, `mv`). If the preparation fails (preflight, lock, config, `restic::env`, `init_repo`), an EXIT trap sets **all** config profiles to `success=0` (decision of the user). Write errors/missing directory: only a warning, the backup is not affected. The run/command level is monitored by the systemd collector of node_exporter (`node_systemd_unit_state`) |
+| Monitoring | **Only per profile, only with `backup --metrics`** (only set in the systemd unit, interactive runs write nothing). File `backupctl.prom` in the directory `monitoring.metrics_dir` (optional, no default; without it `--metrics` writes nothing and prints a notice, decision of the user). `metrics::load` reads the key itself, because it also runs in the EXIT trap before `config::load` (`BACKUPCTL_METRICS_DIR`). Metrics: `backupctl_backup_success`, `_last_success_timestamp_seconds` (0 = never), `_last_run_timestamp_seconds`, `_duration_seconds`, `_foreign_hosts`, label `profile`. Without label `profile`: `backupctl_repository_info{repository}`. **No run metric of its own** (decision of the user): a `backupctl_last_run_timestamp_seconds` was added and removed again, the timer is monitored with `node_systemd_timer_last_trigger_seconds{name="backupctl.timer"}` of the systemd collector (works without S3 login and also if backupctl can't read its config), the write time of the file is `node_textfile_mtime_seconds`. The file is the state at the same time: read the old values, write only profiles of the config (removed ones disappear with the next run). Write atomically after **every** profile (temporary file without `.prom`, `mv`). If the preparation fails (preflight, lock, config, `restic::env`, `init_repo`), an EXIT trap sets **all** config profiles to `success=0` (decision of the user). Write errors/missing directory: only a warning, the backup is not affected. The run/command level is monitored by the systemd collector of node_exporter (`node_systemd_unit_state`) |
 
 ### Profile type `otobo` (phase 7)
 
@@ -288,6 +289,22 @@ missing directory (backup runs, notice). File read by a real `prometheus-node-ex
 Tested with restic 0.16.4 and 0.18.1: wrong S3 secret (0.16 immediately, 0.18 after 30 s with the
 cause, metrics `success=0`), missing repository (all commands exit 1, `backup` initializes), wrong
 password (no `init`), normal run, Ctrl+C during the check.
+
+### Backups instead of snapshots in the output ✅
+- [x] `snapshots`/`restore`: column and argument `ID` (for `otobo` the run tag, IDs of both parts still work)
+- [x] `forget`/`prune` count backups (runs), `(incomplete)` runs listed, profile in `prune` not from `tags[0]`
+
+### Detection of several hosts per bucket ✅
+- [x] `backupctl::metrics::check_hosts` → `backupctl_backup_foreign_hosts{profile}`, `backupctl::metrics::repository_info`
+      → `backupctl_repository_info{repository}`, `backupctl::restic::repository` (shared with `restic::env`)
+- [x] `BACKUPCTL_JQ_DEFS` (`profile`, `epoch`), used by `prune` and `check_hosts`
+- [x] Column `HOST` in the `otobo` table of `snapshots`
+- [x] README: metrics and alert rules
+
+Tested with restic 0.16.4 and 0.18.1 (snapshots of other hosts via `--host`/`--time`): only own backups (0),
+disaster recovery with older snapshots of the old host (0), old host keeps backing up (1 + notice),
+other time zone newer/older (1/0), without `--metrics` (no check, no file), check fails (old value
+kept), EXIT trap (`success=0`, `foreign_hosts` and `repository_info` kept).
 ## Known issues in the current code
 
 - Every `yq` call costs ~0.1 s (Python), `load` takes ~1 s, `validate_profile` ~0.6 s.

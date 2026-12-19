@@ -138,10 +138,25 @@ backup runs anyway.
 | `backupctl_backup_last_success_timestamp_seconds` | End of the last successful backup, 0 if there was none |
 | `backupctl_backup_last_run_timestamp_seconds` | End of the last backup |
 | `backupctl_backup_duration_seconds` | Duration of the last backup |
+| `backupctl_backup_foreign_hosts` | Number of other hosts that backed up the profile into the same repository after the first backup of this host, see below |
+| `backupctl_repository_info` (label `repository`) | Always 1, names the repository this host backs up into |
 
 If the backup fails before the first profile (invalid configuration, repository not reachable,
 another backupctl process running), all profiles are recorded as failed. Profiles removed from the
 configuration disappear from the file with the next run.
+
+**Several servers in one bucket.** Only one server may back up into a bucket. This can happen by
+mistake after a disaster recovery, when the old server comes back and keeps running its backups.
+Two checks detect it:
+
+- `backupctl_backup_foreign_hosts`: after the backups, `backupctl` looks at the host name restic
+  stores in every snapshot. If another host created snapshots of a profile that are newer than the
+  first backup of this host, the value is above 0 and the backup log names the host. Older
+  snapshots of another host are expected after moving to a new server or renaming it and are
+  ignored. This also works if the other server isn't monitored anymore. If the check fails, the
+  previous value is kept.
+- `backupctl_repository_info`: Prometheus adds the `instance` label, so the same repository on
+  several instances means several monitored servers use the bucket.
 
 Example alert rules:
 
@@ -150,6 +165,14 @@ Example alert rules:
   expr: backupctl_backup_success == 0
 - alert: BackupctlProfileTooOld
   expr: time() - backupctl_backup_last_success_timestamp_seconds > 26 * 3600
+- alert: BackupctlTimerNotRunning   # systemd collector of node_exporter, also without S3 login
+  expr: time() - node_systemd_timer_last_trigger_seconds{name="backupctl.timer"} > 26 * 3600
+- alert: BackupctlUnitFailed
+  expr: node_systemd_unit_state{name="backupctl.service", state="failed"} == 1
+- alert: BackupctlForeignHost
+  expr: backupctl_backup_foreign_hosts > 0
+- alert: BackupctlBucketSharedByHosts
+  expr: count by (repository) (backupctl_repository_info) > 1
 ```
 
 The age alert also fires if the timer stops running. When `backupctl` is removed from a server on

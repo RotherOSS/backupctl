@@ -19,6 +19,9 @@ declare -A BACKUPCTL_METRICS_LAST_RUN=()
 declare -A BACKUPCTL_METRICS_LAST_SUCCESS=()
 declare -A BACKUPCTL_METRICS_SUCCESS=()
 declare -A BACKUPCTL_METRICS_DURATION=()
+declare -A BACKUPCTL_METRICS_FOREIGN_HOSTS=()
+# Repository for 'backupctl_repository_info', empty if it can't be read from the configuration
+BACKUPCTL_METRICS_REPOSITORY=""
 
 readonly BACKUPCTL_RETENTION_KEYS=(keep_last keep_hourly keep_daily keep_weekly keep_monthly keep_yearly)
 
@@ -43,15 +46,26 @@ readonly BACKUPCTL_OTOBO_ARTICLE_DIR='
   $Dir =~ s{<OTOBO_CONFIG_(\w+)>}{$Config->Get($1) // ""}ge;
   print "$Dir\n";'
 
+# jq functions for snapshots. 'profile': the profile is the tag that is neither 'files', 'database'
+# nor 'run-…' (reserved names), independent of the order. 'epoch': restic stores the time with the
+# time zone of the host and nanoseconds, so times of different hosts can't be compared as text.
+readonly BACKUPCTL_JQ_DEFS='
+  def profile: (.tags // []) | map(select(. != "files" and . != "database" and (startswith("run-") | not))) | .[0] // "-";
+  def epoch: capture("^(?<dt>[0-9-]+T[0-9:]+)(\\.[0-9]+)?(?<tz>Z|[+-][0-9]{2}:[0-9]{2})$")
+    | (.dt + "Z" | fromdateiso8601)
+      - (if .tz == "Z" then 0
+         else ((.tz[1:3] | tonumber) * 3600 + (.tz[4:6] | tonumber) * 60) * (if .tz[0:1] == "-" then -1 else 1 end)
+         end);'
+
 # jq program that groups the snapshots of an 'otobo' profile into backup runs, sorted by time.
 # Each run has a 'files' and a 'database' snapshot, linked by the 'run-…' tag.
 readonly BACKUPCTL_JQ_RUNS='
   [ .[]
     | ((.tags // []) | map(select(startswith("run-"))) | .[0]) as $run
     | select($run != null)
-    | {run: $run, part: (if (.tags | index("files")) then "files" else "database" end), id, time, paths} ]
+    | {run: $run, part: (if (.tags | index("files")) then "files" else "database" end), id, time, paths, hostname} ]
   | group_by(.run)
-  | map({run: .[0].run, time: (map(.time) | min),
+  | map({run: .[0].run, time: (map(.time) | min), hostname: (map(.hostname) | unique | join(",")),
          files: (map(select(.part == "files")) | .[0]),
          database: (map(select(.part == "database")) | .[0])})
   | sort_by(.time)'
@@ -593,6 +607,18 @@ function backupctl::config::validate_profile {
   fi
 }
 
+# Prints the repository of this server from the configuration.
+function backupctl::restic::repository {
+  local endpoint
+  local bucket
+
+  endpoint="$(backupctl::config::get storage.endpoint)" || return 1
+  bucket="$(backupctl::config::get storage.bucket)" || return 1
+
+  # Fixed folder, so the bucket of the server can hold data of other tools as well
+  echo "s3:${endpoint%/}/${bucket%/}/backupctl"
+}
+
 #######################################
 # Exports the environment variables restic needs to access the repository.
 # Globals:
@@ -601,14 +627,8 @@ function backupctl::config::validate_profile {
 #   1 if a setting can't be read
 #######################################
 function backupctl::restic::env {
-  local endpoint
-  local bucket
-
-  endpoint="$(backupctl::config::get storage.endpoint)" || return 1
-  bucket="$(backupctl::config::get storage.bucket)" || return 1
-
-  # Fixed folder, so the bucket of the server can hold data of other tools as well
-  export RESTIC_REPOSITORY="s3:${endpoint%/}/${bucket%/}/backupctl"
+  RESTIC_REPOSITORY="$(backupctl::restic::repository)" || return 1
+  export RESTIC_REPOSITORY
   RESTIC_PASSWORD="$(backupctl::config::get credentials.encryption_secret)" || return 1
   AWS_ACCESS_KEY_ID="$(backupctl::config::get credentials.s3_username)" || return 1
   AWS_SECRET_ACCESS_KEY="$(backupctl::config::get credentials.s3_password)" || return 1
@@ -1294,6 +1314,9 @@ function backupctl::metrics::load {
     return 1
   fi
 
+  # Without a valid configuration the metric is left out, it never claims a wrong repository
+  BACKUPCTL_METRICS_REPOSITORY="$(backupctl::restic::repository 2>/dev/null)" || BACKUPCTL_METRICS_REPOSITORY=""
+
   if [[ ! -r "${file}" ]]; then
     return 0
   fi
@@ -1305,6 +1328,7 @@ function backupctl::metrics::load {
         last_success_timestamp_seconds) BACKUPCTL_METRICS_LAST_SUCCESS["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
         success) BACKUPCTL_METRICS_SUCCESS["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
         duration_seconds) BACKUPCTL_METRICS_DURATION["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
+        foreign_hosts) BACKUPCTL_METRICS_FOREIGN_HOSTS["${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}" ;;
       esac
     fi
   done < "${file}"
@@ -1365,10 +1389,89 @@ function backupctl::metrics::write {
       "1 if the last backup of the profile succeeded, 0 otherwise." BACKUPCTL_METRICS_SUCCESS
     backupctl::metrics::print duration_seconds \
       "Duration of the last backup of the profile in seconds." BACKUPCTL_METRICS_DURATION
+    backupctl::metrics::print foreign_hosts \
+      "Other hosts that backed up the profile into the same repository after the first backup of this host." \
+      BACKUPCTL_METRICS_FOREIGN_HOSTS
+    backupctl::metrics::repository_info
   } 2>/dev/null > "${tmp}" || ! chmod 644 "${tmp}" || ! mv -f "${tmp}" "${file}"; then
     echo "Can't write metrics to ${file}" >&2
     rm -f "${tmp}" 2>/dev/null
   fi
+}
+
+# Prints the repository of this host as info metric. Prometheus adds the 'instance' label, so
+# several series with the same repository mean several hosts back up into the same bucket.
+function backupctl::metrics::repository_info {
+  local repository="${BACKUPCTL_METRICS_REPOSITORY}"
+
+  if [[ -z "${repository}" ]]; then
+    return 0
+  fi
+
+  # Escaping of label values in the Prometheus text format
+  repository="${repository//\\/\\\\}"
+  repository="${repository//\"/\\\"}"
+
+  echo "# HELP backupctl_repository_info Repository this host backs up into."
+  echo "# TYPE backupctl_repository_info gauge"
+  echo "backupctl_repository_info{repository=\"${repository}\"} 1"
+}
+
+#######################################
+# Checks for each profile whether other hosts backed it up into the same repository after the
+# first backup of this host. Snapshots of other hosts that are older are expected after moving
+# to a new server or renaming it. The host is the one restic stores in every snapshot.
+# Globals:
+#   HOSTNAME
+#   BACKUPCTL_METRICS_PROFILES
+#   BACKUPCTL_METRICS_FOREIGN_HOSTS (set)
+# Outputs:
+#   Writes findings and errors to stderr
+# Returns:
+#   1 if the snapshots can't be read, the values of earlier runs are kept then
+#######################################
+function backupctl::metrics::check_hosts {
+  local -a rows=()
+  local json
+  local result
+  local row
+  local profile
+  local count
+  local hosts
+
+  # One line per profile: profile, number of other hosts, their names
+  if ! json="$(restic snapshots --json 2>/dev/null)" \
+    || ! result="$(yq -r --arg host "${HOSTNAME}" "${BACKUPCTL_JQ_DEFS}"'
+      map({profile: profile, hostname, epoch: (.time | epoch)})
+      | group_by(.profile) | .[]
+      | (map(select(.hostname == $host) | .epoch) | min) as $first
+      | (if $first == null then []
+         else map(select(.hostname != $host and .epoch > $first) | .hostname) | unique end) as $foreign
+      | [.[0].profile, ($foreign | length), ($foreign | join(", "))]
+      | @tsv' <<< "${json}")"; then
+    echo "Can't check the repository for backups of other hosts" >&2
+    return 1
+  fi
+
+  if [[ -n "${result}" ]]; then
+    mapfile -t rows <<< "${result}"
+  fi
+
+  for profile in "${BACKUPCTL_METRICS_PROFILES[@]}"; do
+    BACKUPCTL_METRICS_FOREIGN_HOSTS["${profile}"]=0
+  done
+
+  for row in "${rows[@]}"; do
+    IFS=$'\t' read -r profile count hosts <<< "${row}"
+    if [[ ! -v "BACKUPCTL_METRICS_FOREIGN_HOSTS[${profile}]" ]]; then
+      continue
+    fi
+    BACKUPCTL_METRICS_FOREIGN_HOSTS["${profile}"]="${count}"
+    if [[ "${count}" -gt 0 ]]; then
+      echo "Profile '${profile}' was also backed up by ${hosts} after the first backup of this host" \
+        "(${HOSTNAME}), only one server may back up into a bucket" >&2
+    fi
+  done
 }
 
 # EXIT trap while the backup prepares (configuration, lock, repository): if it aborts before the
@@ -1603,6 +1706,7 @@ function backupctl::forget::runs {
   local -r json="${3}"
   local -a remove=()
   local -a runs=()
+  local -a incomplete=()
   local plan
   local kept
 
@@ -1627,9 +1731,20 @@ function backupctl::forget::runs {
     | select($run != null and (($removed | index($run)) or ($complete | index($run) | not)))
     | .id' <<< "${json}")
 
-  echo "Keeping ${kept} runs, removing ${#runs[@]} runs (${#remove[@]} snapshots)"
+  # Runs without database part, only shown, their file snapshots are already in 'remove'
+  mapfile -t incomplete < <(yq -r '
+    [.[] | select(.tags | index("database")) | .tags[] | select(startswith("run-"))] as $complete
+    | [.[] | (.tags // []) | map(select(startswith("run-"))) | .[0]
+       | select(. != null) | . as $run | select($complete | index($run) | not)]
+    | unique | .[]' <<< "${json}")
+
+  # Counted in backups (runs), each run consists of two snapshots
+  echo "Keeping ${kept} backups, removing $(( ${#runs[@]} + ${#incomplete[@]} ))"
   if [[ "${#runs[@]}" -gt 0 ]]; then
     printf '  %s\n' "${runs[@]}"
+  fi
+  if [[ "${#incomplete[@]}" -gt 0 ]]; then
+    printf '  %s (incomplete)\n' "${incomplete[@]}"
   fi
 
   if [[ "${dry_run}" -eq 1 || "${#remove[@]}" -eq 0 ]]; then
@@ -1738,13 +1853,13 @@ function backupctl::cmd::snapshots {
   fi
 
   if backupctl::restic::is_run_based "${json}"; then
-    printf "%-19s  %-20s  %-8s  %-8s\n" "TIME" "ID" "FILES" "DATABASE"
+    printf "%-19s  %-20s  %-8s  %-8s  %s\n" "TIME" "ID" "FILES" "DATABASE" "HOST"
     yq -r "${BACKUPCTL_JQ_RUNS}"' | .[]
       | [(.time[0:19] | sub("T"; " ")), .run,
-         ((.files.id // "-")[0:8]), ((.database.id // "-")[0:8])]
+         ((.files.id // "-")[0:8]), ((.database.id // "-")[0:8]), .hostname]
       | @tsv' <<< "${json}" \
       | while IFS=$'\t' read -r -a output; do
-        printf "%-19s  %-20s  %-8s  %-8s\n" "${output[@]}"
+        printf "%-19s  %-20s  %-8s  %-8s  %s\n" "${output[@]}"
       done
     exit 0
   fi
@@ -1857,6 +1972,11 @@ function backupctl::cmd::backup {
       backupctl::metrics::write
     fi
   done
+
+  # After the loop, so the backups of this run already count as backups of this host
+  if [[ "${metrics}" -eq 1 ]] && backupctl::metrics::check_hosts; then
+    backupctl::metrics::write
+  fi
 
   echo
   echo "Backed up $(( ${#profiles[@]} - ${#failed[@]} )) of ${#profiles[@]} profiles"
@@ -2119,6 +2239,9 @@ function backupctl::cmd::prune {
   local assume_yes=0
   local -a snapshots=()
   local json
+  local profile
+  local count
+  local total=0
 
   # Parse all parameters
   while [[ "$#" -gt 0 ]]; do
@@ -2153,21 +2276,29 @@ function backupctl::cmd::prune {
   mapfile -t snapshots < <(yq -r '.[].id' <<< "${json}")
 
   if [[ "${#snapshots[@]}" -eq 0 ]]; then
-    echo "No snapshots found"
+    echo "No backups found"
     exit 0
   fi
 
   echo "Repository ${RESTIC_REPOSITORY} contains:"
-  yq -r 'group_by(.tags[0]) | .[] | "  \(.[0].tags[0] // "-"): \(length) snapshots"' <<< "${json}"
+  # Counted in backups: a run of an 'otobo' profile has two snapshots
+  while IFS=$'\t' read -r profile count; do
+    echo "  ${profile}: ${count} backups"
+    total=$(( total + count ))
+  done < <(yq -r "${BACKUPCTL_JQ_DEFS}"'
+    map({profile: profile, run: ((.tags // []) | map(select(startswith("run-"))) | .[0])})
+    | group_by(.profile) | .[]
+    | [.[0].profile, ((map(.run | select(. != null)) | unique | length) + (map(select(.run == null)) | length))]
+    | @tsv' <<< "${json}")
 
-  if ! backupctl::util::confirm "Remove all ${#snapshots[@]} snapshots? This cannot be undone." "${assume_yes}"; then
+  if ! backupctl::util::confirm "Remove all ${total} backups? This cannot be undone." "${assume_yes}"; then
     echo "Aborted" >&2
     exit 1
   fi
 
-  echo "==> Removing ${#snapshots[@]} snapshots"
-  if ! restic forget "${snapshots[@]}"; then
-    echo "Removing the snapshots failed" >&2
+  echo "==> Removing ${total} backups"
+  if ! restic forget --quiet "${snapshots[@]}"; then
+    echo "Removing the backups failed" >&2
     exit 1
   fi
 
